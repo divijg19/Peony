@@ -1,0 +1,44 @@
+name: Validate Peony
+description: Check formatting, modules, tests, and the CLI entry points.
+runs:
+  using: composite
+  steps:
+    - name: Set up Go
+      uses: actions/setup-go@v7
+      with:
+        go-version: '1.27.x'
+        check-latest: true
+        cache: true
+
+    - name: Check formatting
+      shell: bash
+      run: |
+        files="$(gofmt -l .)"
+        if [[ -n "${files}" ]]; then
+          printf 'The following files need gofmt:\n%s\n' "${files}"
+          exit 1
+        fi
+
+    - name: Check module tidiness
+      shell: bash
+      run: go mod tidy -diff
+
+    - name: Vet
+      shell: bash
+      run: go vet ./...
+
+    - name: Test
+      shell: bash
+      run: go test -race ./...
+
+    - name: Build and smoke-test Peony
+      shell: bash
+      run: |
+        output="$(mktemp -d "${RUNNER_TEMP}/peony.XXXXXX")"
+        trap 'rm -rf "${output}"' EXIT
+        go build -trimpath -o "${output}/peony" ./cmd/peony
+        "${output}/peony" version
+        "${output}/peony" help tui
+        ln -s peony "${output}/bloom"
+        "${output}/bloom" --help
+        bash -s -- --help < install.sh

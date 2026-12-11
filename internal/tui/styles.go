@@ -1,15 +1,13 @@
 package tui
 
-import "github.com/charmbracelet/lipgloss"
+import "charm.land/lipgloss/v2"
 
 var (
 	rootStyle         = lipgloss.NewStyle().Padding(rootPadY, rootPadX).Background(lipgloss.Color("235"))
 	titleStyle        = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("223"))
 	activeLabelStyle  = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("223"))
 	metaStrongStyle   = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("187"))
-	metaStyle         = lipgloss.NewStyle().Foreground(lipgloss.Color("181"))
 	subtleStyle       = lipgloss.NewStyle().Foreground(lipgloss.Color("248"))
-	hintStyle         = lipgloss.NewStyle().Foreground(lipgloss.Color("245"))
 	keyStyle          = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("230")).Background(lipgloss.Color("239")).Padding(0, 1)
 	keyDescStyle      = lipgloss.NewStyle().Foreground(lipgloss.Color("251"))
 	promptBarStyle    = lipgloss.NewStyle().Border(lipgloss.NormalBorder()).BorderForeground(lipgloss.Color("180")).Foreground(lipgloss.Color("252")).Padding(0, 1)
@@ -23,8 +21,6 @@ var (
 	rowTitleStyle     = lipgloss.NewStyle().Foreground(lipgloss.Color("252"))
 	selectedStyle     = lipgloss.NewStyle().Foreground(lipgloss.Color("235")).Background(lipgloss.Color("180"))
 	selectedMetaStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("236")).Background(lipgloss.Color("180"))
-	filterStyle       = lipgloss.NewStyle().Foreground(lipgloss.Color("250")).Padding(0, 1)
-	filterActiveStyle = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("235")).Background(lipgloss.Color("180")).Padding(0, 1)
 	paneStyle         = lipgloss.NewStyle().Border(lipgloss.NormalBorder()).BorderForeground(lipgloss.Color("240")).Padding(0, 1)
 	activePaneStyle   = lipgloss.NewStyle().Border(lipgloss.NormalBorder()).BorderForeground(lipgloss.Color("180")).Padding(0, 1)
 	sheetStyle        = lipgloss.NewStyle().Border(lipgloss.NormalBorder()).BorderForeground(lipgloss.Color("240")).Padding(0, 1)

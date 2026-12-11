@@ -3,7 +3,8 @@ package tui
 import (
 	"strings"
 
-	"github.com/charmbracelet/lipgloss"
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 )
 
 type layoutKind int
@@ -61,8 +62,8 @@ func (m Model) layout() frameLayout {
 	layout := frameLayout{
 		width:         width,
 		height:        height,
-		contentWidth:  maxInt(1, width-rootPadX*2),
-		contentHeight: maxInt(1, height-rootPadY*2),
+		contentWidth:  max(1, width-rootPadX*2),
+		contentHeight: max(1, height-rootPadY*2),
 		headerHeight:  nameHeaderHeight,
 		footerHeight:  footerHeight,
 	}
@@ -77,42 +78,42 @@ func (m Model) layout() frameLayout {
 	if layout.contentHeight >= 25 {
 		layout.promptHeight = 5
 	}
-	if capHeight := maxInt(1, layout.contentHeight/5); layout.promptHeight > capHeight {
+	if capHeight := max(1, layout.contentHeight/5); layout.promptHeight > capHeight {
 		layout.promptHeight = capHeight
 	}
 	layout.bodyWidth = layout.contentWidth
-	layout.bodyHeight = maxInt(1, layout.contentHeight-layout.headerHeight-layout.promptHeight-layout.footerHeight)
+	layout.bodyHeight = max(1, layout.contentHeight-layout.headerHeight-layout.promptHeight-layout.footerHeight)
 	layout.mainWidth = layout.bodyWidth
 
 	switch {
 	case width >= wideWidth:
 		layout.kind = layoutWide
 		if width >= contextOutputWidth && m.hasContextOutput(layout.contentWidth, layout.promptHeight) {
-			layout.contextWidth = minInt(34, maxInt(28, layout.contentWidth*22/100))
+			layout.contextWidth = min(34, max(28, layout.contentWidth*22/100))
 			layout.contextHeight = layout.bodyHeight
-			layout.mainWidth = maxInt(40, layout.contentWidth-layout.contextWidth-paneGap)
+			layout.mainWidth = max(40, layout.contentWidth-layout.contextWidth-paneGap)
 		}
 		queueWidth := layout.mainWidth * 44 / 100
-		queueWidth = minInt(60, maxInt(44, queueWidth))
+		queueWidth = min(60, max(44, queueWidth))
 		maxQueue := layout.mainWidth * 50 / 100
 		if queueWidth > maxQueue {
 			queueWidth = maxQueue
 		}
 		available := layout.mainWidth - paneGap
 		layout.queueWidth = queueWidth
-		layout.detailWidth = maxInt(24, available-queueWidth)
+		layout.detailWidth = max(24, available-queueWidth)
 		layout.queueHeight = layout.bodyHeight
 		layout.detailHeight = layout.bodyHeight
 	case width >= mediumWidth:
 		layout.kind = layoutMedium
-		available := maxInt(2, layout.bodyHeight-paneGap)
+		available := max(2, layout.bodyHeight-paneGap)
 		layout.queueWidth = layout.bodyWidth
 		layout.detailWidth = layout.bodyWidth
-		layout.queueHeight = maxInt(5, available*11/20)
+		layout.queueHeight = max(5, available*11/20)
 		if layout.queueHeight > available-4 {
-			layout.queueHeight = maxInt(3, available-4)
+			layout.queueHeight = max(3, available-4)
 		}
-		layout.detailHeight = maxInt(1, available-layout.queueHeight)
+		layout.detailHeight = max(1, available-layout.queueHeight)
 	default:
 		layout.kind = layoutCompact
 		layout.queueWidth = layout.bodyWidth
@@ -123,7 +124,14 @@ func (m Model) layout() frameLayout {
 	return layout
 }
 
-func (m Model) View() string {
+// View implements tea.Model. Bloom always runs in the alternate screen.
+func (m Model) View() tea.View {
+	v := tea.NewView(m.render())
+	v.AltScreen = true
+	return v
+}
+
+func (m Model) render() string {
 	layout := m.layout()
 	if layout.kind == layoutSmall {
 		return smallStyle.Width(layout.width).Height(layout.height).Render(
@@ -195,18 +203,11 @@ func (m Model) browseView(layout frameLayout) string {
 
 func (m Model) queueVisibleItems() int {
 	layout := m.layout()
-	height := layout.queueHeight - paneStyle.GetVerticalFrameSize() - 2
-	if height < 1 {
-		return 1
-	}
-	return maxInt(1, height/2)
+	rowsHeight := layout.queueHeight - paneStyle.GetVerticalFrameSize() - 1 // queue title
+	return max(1, rowsHeight/2)
 }
 
 func (m Model) detailVisibleLines() int {
 	layout := m.layout()
-	height := layout.detailHeight - paneStyle.GetVerticalFrameSize() - 4
-	if height < 1 {
-		return 1
-	}
-	return height
+	return max(1, layout.detailHeight-paneStyle.GetVerticalFrameSize())
 }

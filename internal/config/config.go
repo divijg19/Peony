@@ -80,8 +80,32 @@ func Save(cfg Config) error {
 		return fmt.Errorf("marshal config: %w", err)
 	}
 
-	if err := os.WriteFile(path, data, 0o644); err != nil {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".config-*.json")
+	if err != nil {
+		return fmt.Errorf("create config temp file: %w", err)
+	}
+	tmpPath := tmp.Name()
+	defer func() {
+		_ = os.Remove(tmpPath)
+	}()
+
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
 		return fmt.Errorf("write config: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("sync config: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("close config: %w", err)
+	}
+	if err := os.Chmod(tmpPath, 0o644); err != nil {
+		return fmt.Errorf("chmod config: %w", err)
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return fmt.Errorf("replace config: %w", err)
 	}
 	return nil
 }
@@ -90,12 +114,11 @@ func Save(cfg Config) error {
 func Normalize(cfg Config) Config {
 	cfg.Editor = strings.TrimSpace(cfg.Editor)
 	cfg.SettleDuration = strings.TrimSpace(cfg.SettleDuration)
-	if cfg.SettleDuration == "" {
+	d, err := time.ParseDuration(cfg.SettleDuration)
+	if err != nil || d <= 0 {
 		cfg.SettleDuration = DefaultSettleDuration.String()
-		return cfg
-	}
-	if _, err := time.ParseDuration(cfg.SettleDuration); err != nil {
-		cfg.SettleDuration = DefaultSettleDuration.String()
+	} else {
+		cfg.SettleDuration = d.String()
 	}
 	return cfg
 }

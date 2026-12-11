@@ -7,8 +7,9 @@ import (
 	"testing"
 	"time"
 
-	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/divijg19/peony/internal/app"
 	"github.com/divijg19/peony/internal/core"
@@ -28,25 +29,17 @@ func newTestModel(t *testing.T) Model {
 	if err != nil {
 		t.Fatalf("new service: %v", err)
 	}
+	service.SetSettleDuration(0)
 	return NewModel(service)
 }
 
-func withSettleDuration(t *testing.T, duration time.Duration) {
-	t.Helper()
-	previous := core.SettleDuration
-	core.SettleDuration = duration
-	t.Cleanup(func() {
-		core.SettleDuration = previous
-	})
-}
-
-func press(m Model, key tea.KeyMsg) Model {
+func press(m Model, key tea.KeyPressMsg) Model {
 	next, _ := m.Update(key)
 	return next.(Model)
 }
 
-func runeKey(r rune) tea.KeyMsg {
-	return tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}}
+func runeKey(r rune) tea.KeyPressMsg {
+	return tea.KeyPressMsg{Code: r, Text: string(r)}
 }
 
 func sized(m Model, width, height int) Model {
@@ -57,7 +50,7 @@ func sized(m Model, width, height int) Model {
 func runCommand(m Model, value string) Model {
 	m = press(m, runeKey(':'))
 	m.command.SetValue(value)
-	return press(m, tea.KeyMsg{Type: tea.KeyEnter})
+	return press(m, tea.KeyPressMsg{Code: tea.KeyEnter})
 }
 
 func outputText(m Model) string {
@@ -67,7 +60,7 @@ func outputText(m Model) string {
 func assertViewFits(t *testing.T, m Model, width, height int) string {
 	t.Helper()
 	m = sized(m, width, height)
-	view := m.View()
+	view := m.render()
 	if got := lipgloss.Width(view); got > width {
 		t.Fatalf("view width = %d, want <= %d\n%s", got, width, view)
 	}
@@ -89,15 +82,25 @@ func assertEveryLineWidth(t *testing.T, view string, width int) {
 	}
 }
 
+func TestViewUsesAltScreen(t *testing.T) {
+	m := newTestModel(t)
+	view := m.View()
+	if !view.AltScreen {
+		t.Fatal("View().AltScreen = false, want true")
+	}
+	if view.Content != m.render() {
+		t.Fatal("View().Content does not match the rendered model")
+	}
+}
+
 func TestModelCaptureSaveCancelAndEmptyValidation(t *testing.T) {
-	withSettleDuration(t, 0)
 	m := newTestModel(t)
 
 	m = press(m, runeKey('a'))
 	if m.mode != ModeCapture {
 		t.Fatalf("mode = %v, want capture", m.mode)
 	}
-	m = press(m, tea.KeyMsg{Type: tea.KeyCtrlS})
+	m = press(m, tea.KeyPressMsg{Code: 's', Mod: tea.ModCtrl})
 	if m.mode != ModeCapture {
 		t.Fatalf("empty save should stay in capture mode, got %v", m.mode)
 	}
@@ -106,7 +109,7 @@ func TestModelCaptureSaveCancelAndEmptyValidation(t *testing.T) {
 	}
 
 	m.addBox.SetValue("a quiet thought")
-	m = press(m, tea.KeyMsg{Type: tea.KeyCtrlS})
+	m = press(m, tea.KeyPressMsg{Code: 's', Mod: tea.ModCtrl})
 	if m.mode != ModeBrowse {
 		t.Fatalf("mode after save = %v, want browse", m.mode)
 	}
@@ -116,14 +119,13 @@ func TestModelCaptureSaveCancelAndEmptyValidation(t *testing.T) {
 
 	m = press(m, runeKey('a'))
 	m.addBox.SetValue("cancel me")
-	m = press(m, tea.KeyMsg{Type: tea.KeyEsc})
+	m = press(m, tea.KeyPressMsg{Code: tea.KeyEsc})
 	if len(m.snapshot.Thoughts) != 1 {
 		t.Fatalf("thought count after cancel = %d, want 1", len(m.snapshot.Thoughts))
 	}
 }
 
 func TestModelTendSaveCancelAndRest(t *testing.T) {
-	withSettleDuration(t, 0)
 	m := newTestModel(t)
 	id, err := m.service.Capture("rough edge")
 	if err != nil {
@@ -137,7 +139,7 @@ func TestModelTendSaveCancelAndRest(t *testing.T) {
 	}
 	m.tendContent.SetValue("rough edge, softened")
 	m.tendNote.SetValue("left a note")
-	m = press(m, tea.KeyMsg{Type: tea.KeyCtrlS})
+	m = press(m, tea.KeyPressMsg{Code: 's', Mod: tea.ModCtrl})
 	if m.mode != ModeBrowse {
 		t.Fatalf("mode after tend = %v, want browse", m.mode)
 	}
@@ -156,7 +158,6 @@ func TestModelTendSaveCancelAndRest(t *testing.T) {
 
 func TestFocusedQueueFilteringSearchAndOrdering(t *testing.T) {
 	m := newTestModel(t)
-	withSettleDuration(t, 0)
 	readyID, err := m.service.Capture("ready alpha")
 	if err != nil {
 		t.Fatalf("capture ready: %v", err)
@@ -165,14 +166,17 @@ func TestFocusedQueueFilteringSearchAndOrdering(t *testing.T) {
 	if err != nil {
 		t.Fatalf("capture tended: %v", err)
 	}
-	if err := m.service.Tend(tendedID, "tended beta", nil); err != nil {
+	tended, err := m.service.Thought(tendedID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.service.Tend(tended.Thought, "tended beta", nil); err != nil {
 		t.Fatalf("tend beta: %v", err)
 	}
 
-	previous := core.SettleDuration
-	core.SettleDuration = time.Hour
+	m.service.SetSettleDuration(time.Hour)
 	restingID, err := m.service.Capture("settling gamma")
-	core.SettleDuration = previous
+	m.service.SetSettleDuration(0)
 	if err != nil {
 		t.Fatalf("capture resting: %v", err)
 	}
@@ -204,11 +208,11 @@ func TestFocusedQueueFilteringSearchAndOrdering(t *testing.T) {
 		t.Fatalf("ready ordering = [%d %d], want ready then tended", m.snapshot.Thoughts[0].Thought.ID, m.snapshot.Thoughts[1].Thought.ID)
 	}
 
-	m = press(m, tea.KeyMsg{Type: tea.KeyRight})
+	m = press(m, tea.KeyPressMsg{Code: tea.KeyRight})
 	if m.filter != FilterResting || len(m.snapshot.Thoughts) != 1 || m.snapshot.Thoughts[0].Thought.ID != restingID {
 		t.Fatalf("resting filter mismatch: filter=%v thoughts=%+v", m.filter, m.snapshot.Thoughts)
 	}
-	m = press(m, tea.KeyMsg{Type: tea.KeyRight})
+	m = press(m, tea.KeyPressMsg{Code: tea.KeyRight})
 	if m.filter != FilterAll || len(m.snapshot.Thoughts) != 4 {
 		t.Fatalf("all filter mismatch: filter=%v thoughts=%+v", m.filter, m.snapshot.Thoughts)
 	}
@@ -217,8 +221,8 @@ func TestFocusedQueueFilteringSearchAndOrdering(t *testing.T) {
 			t.Fatalf("archived thought leaked into Bloom all filter: %+v", m.snapshot.Thoughts)
 		}
 	}
-	if strings.Contains(m.View(), "archived epsilon") {
-		t.Fatalf("archived thought rendered in Bloom all view: %q", m.View())
+	if strings.Contains(m.render(), "archived epsilon") {
+		t.Fatalf("archived thought rendered in Bloom all view: %q", m.render())
 	}
 	foundEvolved := false
 	for _, item := range m.snapshot.Thoughts {
@@ -232,14 +236,13 @@ func TestFocusedQueueFilteringSearchAndOrdering(t *testing.T) {
 
 	m = press(m, runeKey('/'))
 	m.search.SetValue("archived")
-	m = press(m, tea.KeyMsg{Type: tea.KeyEnter})
+	m = press(m, tea.KeyPressMsg{Code: tea.KeyEnter})
 	if !strings.Contains(m.status, "No matching thought") {
 		t.Fatalf("search status = %q, want gentle empty", m.status)
 	}
 }
 
 func TestLayoutFitsWideMediumCompactAndSmall(t *testing.T) {
-	withSettleDuration(t, 0)
 	m := newTestModel(t)
 	for i := 0; i < 5; i++ {
 		if _, err := m.service.Capture(fmt.Sprintf("thought %d", i)); err != nil {
@@ -273,7 +276,6 @@ func TestLayoutFitsWideMediumCompactAndSmall(t *testing.T) {
 }
 
 func TestPromptBarAlwaysPresentAndBounded(t *testing.T) {
-	withSettleDuration(t, 0)
 	m := newTestModel(t)
 	if _, err := m.service.Capture("alpha"); err != nil {
 		t.Fatalf("capture: %v", err)
@@ -283,8 +285,8 @@ func TestPromptBarAlwaysPresentAndBounded(t *testing.T) {
 	if got := m.layout().promptHeight; got != 5 {
 		t.Fatalf("browse prompt height = %d, want 5", got)
 	}
-	if !strings.Contains(m.View(), "Bloom") || !strings.Contains(m.View(), "/ search") || !strings.Contains(m.View(), ": command") {
-		t.Fatalf("browse prompt bar missing launcher text: %q", m.View())
+	if !strings.Contains(m.render(), "Bloom") || !strings.Contains(m.render(), "/ search") || !strings.Contains(m.render(), ": command") {
+		t.Fatalf("browse prompt bar missing launcher text: %q", m.render())
 	}
 
 	m = press(m, runeKey('/'))
@@ -296,7 +298,7 @@ func TestPromptBarAlwaysPresentAndBounded(t *testing.T) {
 		t.Fatalf("prompt height = %d, want <= 20%% of %d", layout.promptHeight, layout.height)
 	}
 
-	for _, key := range []tea.KeyMsg{runeKey(':'), runeKey('f'), runeKey('x')} {
+	for _, key := range []tea.KeyPressMsg{runeKey(':'), runeKey('f'), runeKey('x')} {
 		m = sized(newTestModel(t), 120, 32)
 		if _, err := m.service.Capture("alpha"); err != nil {
 			t.Fatalf("capture: %v", err)
@@ -310,7 +312,6 @@ func TestPromptBarAlwaysPresentAndBounded(t *testing.T) {
 }
 
 func TestCommandBarRunsReadableCommands(t *testing.T) {
-	withSettleDuration(t, 0)
 	m := newTestModel(t)
 	id, err := m.service.Capture("visible alpha")
 	if err != nil {
@@ -329,13 +330,13 @@ func TestCommandBarRunsReadableCommands(t *testing.T) {
 		command string
 		want    string
 	}{
-		{"help", "Peony commands"},
-		{"help view", "peony view"},
+		{"help", "Bloom commands"},
+		{"help view", ":view"},
 		{"view", "Visible thoughts"},
 		{fmt.Sprintf("view %d", id), "CONTENT"},
 		{"view archived", "archived omega"},
 		{"tend", "Ready to tend"},
-		{"version", "Peony v0.4"},
+		{"version", "peony dev"},
 		{"config", "Current configuration"},
 		{"later", "Unknown command"},
 		{"tui", "Bloom is already open"},
@@ -348,14 +349,13 @@ func TestCommandBarRunsReadableCommands(t *testing.T) {
 }
 
 func TestCommandBarRunsMutatingAndTUIScreenCommands(t *testing.T) {
-	withSettleDuration(t, 0)
 	m := newTestModel(t)
 
 	m = runCommand(m, "add")
 	if m.mode != ModeCapture {
 		t.Fatalf("bare add mode = %v, want capture", m.mode)
 	}
-	m = press(m, tea.KeyMsg{Type: tea.KeyEsc})
+	m = press(m, tea.KeyPressMsg{Code: tea.KeyEsc})
 
 	m = runCommand(m, "add command-born thought")
 	if len(m.snapshot.Thoughts) != 1 || m.snapshot.Thoughts[0].Thought.Content != "command-born thought" {
@@ -375,10 +375,10 @@ func TestCommandBarRunsMutatingAndTUIScreenCommands(t *testing.T) {
 	}
 
 	m = runCommand(m, fmt.Sprintf("tend %d", id))
-	if m.mode != ModeTend || m.tendID != id {
-		t.Fatalf("tend command mode=%v tendID=%d want mode tend id %d", m.mode, m.tendID, id)
+	if m.mode != ModeTend || m.tendTarget.ID != id {
+		t.Fatalf("tend command mode=%v tendID=%d want mode tend id %d", m.mode, m.tendTarget.ID, id)
 	}
-	m = press(m, tea.KeyMsg{Type: tea.KeyEsc})
+	m = press(m, tea.KeyPressMsg{Code: tea.KeyEsc})
 
 	m = runCommand(m, fmt.Sprintf("evolve %d", id))
 	if !strings.Contains(outputText(m), fmt.Sprintf("Evolved #%d", id)) {
@@ -391,8 +391,8 @@ func TestCommandBarRunsMutatingAndTUIScreenCommands(t *testing.T) {
 	}
 	m.reloadPreserving(secondID)
 	m = runCommand(m, fmt.Sprintf("release %d", secondID))
-	if m.mode != ModeReleaseConfirm || m.pendingReleaseID != secondID {
-		t.Fatalf("release command mode=%v pending=%d want confirm %d", m.mode, m.pendingReleaseID, secondID)
+	if m.mode != ModeReleaseConfirm || m.pendingRelease.ID != secondID {
+		t.Fatalf("release command mode=%v pending=%d want confirm %d", m.mode, m.pendingRelease.ID, secondID)
 	}
 	if _, err := m.service.Thought(secondID); err != nil {
 		t.Fatalf("release command should not delete before confirmation: %v", err)
@@ -400,7 +400,6 @@ func TestCommandBarRunsMutatingAndTUIScreenCommands(t *testing.T) {
 }
 
 func TestContextOutputOnlyForWideOverflow(t *testing.T) {
-	withSettleDuration(t, 0)
 	m := newTestModel(t)
 	if _, err := m.service.Capture("alpha"); err != nil {
 		t.Fatalf("capture: %v", err)
@@ -417,7 +416,7 @@ func TestContextOutputOnlyForWideOverflow(t *testing.T) {
 	if got := m.layout().contextWidth; got != 0 {
 		t.Fatalf("short output context width = %d, want 0", got)
 	}
-	m = press(m, tea.KeyMsg{Type: tea.KeyCtrlO})
+	m = press(m, tea.KeyPressMsg{Code: 'o', Mod: tea.ModCtrl})
 	if m.focus == FocusOutput || m.output.Open {
 		t.Fatalf("short output should stay in prompt, focus=%v open=%v", m.focus, m.output.Open)
 	}
@@ -430,18 +429,18 @@ func TestContextOutputOnlyForWideOverflow(t *testing.T) {
 	if got := m.layout().contextWidth; got == 0 {
 		t.Fatal("wide overflow should reserve contextual output")
 	}
-	if !strings.Contains(m.View(), "Output") {
-		t.Fatalf("wide overflow view should render contextual output: %q", m.View())
+	if !strings.Contains(m.render(), "Output") {
+		t.Fatalf("wide overflow view should render contextual output: %q", m.render())
 	}
-	m = press(m, tea.KeyMsg{Type: tea.KeyCtrlO})
+	m = press(m, tea.KeyPressMsg{Code: 'o', Mod: tea.ModCtrl})
 	if m.focus != FocusOutput {
 		t.Fatalf("ctrl+o focus = %v, want output", m.focus)
 	}
-	m = press(m, tea.KeyMsg{Type: tea.KeyDown})
+	m = press(m, tea.KeyPressMsg{Code: tea.KeyDown})
 	if m.output.ScrollOffset == 0 {
 		t.Fatal("output should scroll independently when focused")
 	}
-	m = press(m, tea.KeyMsg{Type: tea.KeyEsc})
+	m = press(m, tea.KeyPressMsg{Code: tea.KeyEsc})
 	if m.focus == FocusOutput || m.output.Open {
 		t.Fatalf("esc should close focused output, focus=%v open=%v", m.focus, m.output.Open)
 	}
@@ -451,13 +450,12 @@ func TestContextOutputOnlyForWideOverflow(t *testing.T) {
 	if got := m.layout().contextWidth; got != 0 {
 		t.Fatalf("medium overflow context width = %d, want collapsed output", got)
 	}
-	if !strings.Contains(m.View(), "long command feedback") {
-		t.Fatalf("medium overflow should collapse into body output: %q", m.View())
+	if !strings.Contains(m.render(), "long command feedback") {
+		t.Fatalf("medium overflow should collapse into body output: %q", m.render())
 	}
 }
 
 func TestChromeRowsFillEveryWindowLine(t *testing.T) {
-	withSettleDuration(t, 0)
 	m := newTestModel(t)
 	if _, err := m.service.Capture("alpha"); err != nil {
 		t.Fatalf("capture: %v", err)
@@ -481,7 +479,6 @@ func TestChromeRowsFillEveryWindowLine(t *testing.T) {
 }
 
 func TestPromptHistoryRecall(t *testing.T) {
-	withSettleDuration(t, 0)
 	m := newTestModel(t)
 	if _, err := m.service.Capture("alpha"); err != nil {
 		t.Fatalf("capture: %v", err)
@@ -490,24 +487,23 @@ func TestPromptHistoryRecall(t *testing.T) {
 
 	m = press(m, runeKey('/'))
 	m.search.SetValue("alpha")
-	m = press(m, tea.KeyMsg{Type: tea.KeyEnter})
+	m = press(m, tea.KeyPressMsg{Code: tea.KeyEnter})
 	m = press(m, runeKey('/'))
-	m = press(m, tea.KeyMsg{Type: tea.KeyUp})
+	m = press(m, tea.KeyPressMsg{Code: tea.KeyUp})
 	if got := m.search.Value(); got != "alpha" {
 		t.Fatalf("search history recall = %q, want alpha", got)
 	}
-	m = press(m, tea.KeyMsg{Type: tea.KeyEsc})
+	m = press(m, tea.KeyPressMsg{Code: tea.KeyEsc})
 
 	m = runCommand(m, "version")
 	m = press(m, runeKey(':'))
-	m = press(m, tea.KeyMsg{Type: tea.KeyUp})
+	m = press(m, tea.KeyPressMsg{Code: tea.KeyUp})
 	if got := m.command.Value(); got != "version" {
 		t.Fatalf("command history recall = %q, want version", got)
 	}
 }
 
 func TestQueueAndDetailScrolling(t *testing.T) {
-	withSettleDuration(t, 0)
 	m := newTestModel(t)
 	for i := 0; i < 24; i++ {
 		if _, err := m.service.Capture(fmt.Sprintf("scroll thought %02d", i)); err != nil {
@@ -517,25 +513,24 @@ func TestQueueAndDetailScrolling(t *testing.T) {
 	m.reloadPreserving(0)
 	m = sized(m, 90, 24)
 	for i := 0; i < 14; i++ {
-		m = press(m, tea.KeyMsg{Type: tea.KeyDown})
+		m = press(m, tea.KeyPressMsg{Code: tea.KeyDown})
 	}
 	if m.queueOffset == 0 {
 		t.Fatal("queue offset should advance after moving beyond visible rows")
 	}
 
-	m = press(m, tea.KeyMsg{Type: tea.KeyEnter})
-	m = press(m, tea.KeyMsg{Type: tea.KeyCtrlD})
+	m = press(m, tea.KeyPressMsg{Code: tea.KeyEnter})
+	m = press(m, tea.KeyPressMsg{Code: 'd', Mod: tea.ModCtrl})
 	if m.detailOffset == 0 {
 		t.Fatal("detail offset should advance when detail is focused and Ctrl+D is pressed")
 	}
-	m = press(m, tea.KeyMsg{Type: tea.KeyCtrlU})
+	m = press(m, tea.KeyPressMsg{Code: 'u', Mod: tea.ModCtrl})
 	if m.detailOffset != 0 {
 		t.Fatalf("detail offset = %d, want 0 after Ctrl+U", m.detailOffset)
 	}
 }
 
 func TestPromptBarModes(t *testing.T) {
-	withSettleDuration(t, 0)
 	m := newTestModel(t)
 	if _, err := m.service.Capture("alpha"); err != nil {
 		t.Fatalf("capture: %v", err)
@@ -543,7 +538,7 @@ func TestPromptBarModes(t *testing.T) {
 	m.reloadPreserving(0)
 	m = sized(m, 120, 32)
 
-	browse := m.View()
+	browse := ansi.Strip(m.render())
 	for _, want := range []string{"Move gently", "a capture", "x release"} {
 		if !strings.Contains(browse, want) {
 			t.Fatalf("browse chrome missing %q: %q", want, browse)
@@ -559,50 +554,163 @@ func TestPromptBarModes(t *testing.T) {
 	}
 
 	m = press(m, runeKey('/'))
-	search := m.View()
-	if !strings.Contains(search, "Search") || !strings.Contains(search, "enter apply") {
+	search := ansi.Strip(m.render())
+	if !strings.Contains(search, "Search") || !strings.Contains(search, "enter") || !strings.Contains(search, "apply") {
 		t.Fatalf("search prompt incomplete: %q", search)
 	}
-	m = press(m, tea.KeyMsg{Type: tea.KeyEsc})
+	m = press(m, tea.KeyPressMsg{Code: tea.KeyEsc})
 
 	m = press(m, runeKey(':'))
 	if m.mode != ModeCommand {
 		t.Fatalf("mode = %v, want command", m.mode)
 	}
-	command := m.View()
-	if !strings.Contains(command, "Command") || !strings.Contains(command, "enter run") {
+	command := ansi.Strip(m.render())
+	if !strings.Contains(command, "Command") || !strings.Contains(command, "enter") || !strings.Contains(command, "run") {
 		t.Fatalf("command prompt incomplete: %q", command)
 	}
 	m.command.SetValue("help")
-	m = press(m, tea.KeyMsg{Type: tea.KeyEnter})
+	m = press(m, tea.KeyPressMsg{Code: tea.KeyEnter})
 	if m.mode != ModeBrowse || !strings.Contains(m.status, "Help opened") {
 		t.Fatalf("command validation result: mode=%v status=%q", m.mode, m.status)
 	}
 
 	m = press(m, runeKey('f'))
-	filter := m.View()
-	if !strings.Contains(filter, "Ready") || !strings.Contains(filter, "Resting") || !strings.Contains(filter, "All") || !strings.Contains(filter, "h/l choose") {
+	filter := ansi.Strip(m.render())
+	if !strings.Contains(filter, "Ready") || !strings.Contains(filter, "Resting") || !strings.Contains(filter, "All") || !strings.Contains(filter, "h/l") || !strings.Contains(filter, "choose") {
 		t.Fatalf("filter prompt incomplete: %q", filter)
 	}
 	if strings.Contains(filter, "Memory") {
 		t.Fatalf("filter view should not expose Memory: %q", filter)
 	}
-	m = press(m, tea.KeyMsg{Type: tea.KeyEsc})
+	m = press(m, tea.KeyPressMsg{Code: tea.KeyEsc})
 
 	m = press(m, runeKey('x'))
-	release := m.View()
-	if !strings.Contains(release, "Release #1 permanently") || !strings.Contains(release, "reindexes local IDs") {
+	release := ansi.Strip(m.render())
+	if !strings.Contains(release, "Release #1 permanently") || !strings.Contains(release, "deletes the thought and its history") {
 		t.Fatalf("release prompt incomplete: %q", release)
 	}
 }
 
+func TestBloomRoutesBracketedPasteToFocusedEditor(t *testing.T) {
+	m := newTestModel(t)
+	m = press(m, runeKey('a'))
+	const thought = "first line\n次の行"
+	next, _ := m.Update(tea.PasteMsg{Content: thought})
+	m = next.(Model)
+	m = press(m, tea.KeyPressMsg{Code: 's', Mod: tea.ModCtrl})
+	item, err := m.service.Thought(m.selectedID())
+	if err != nil || item.Thought.Content != thought {
+		t.Fatalf("captured paste = %q, err = %v", item.Thought.Content, err)
+	}
+
+	m = press(m, runeKey('t'))
+	m = press(m, tea.KeyPressMsg{Code: tea.KeyTab})
+	next, _ = m.Update(tea.PasteMsg{Content: "pasted note"})
+	m = next.(Model)
+	if m.tendNote.Value() != "pasted note" || m.tendContent.Value() != thought {
+		t.Fatalf("tend paste changed the wrong input: %q / %q", m.tendNote.Value(), m.tendContent.Value())
+	}
+}
+
+func TestBloomDoesNotOpenOrSaveLossyTendDrafts(t *testing.T) {
+	for name, original := range map[string]string{
+		"long thought": strings.Repeat("ordinary line\n", 10000) + "must keep this last line",
+		"interior tab": "word\tword",
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := newTestModel(t)
+			id, err := m.service.Capture(original)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m.reloadPreserving(id)
+			m = press(m, runeKey('t'))
+			if m.mode == ModeTend || !strings.Contains(m.status, fmt.Sprintf("peony tend %d", id)) {
+				t.Fatalf("opened a lossy draft: mode=%v status=%q", m.mode, m.status)
+			}
+			item, err := m.service.Thought(id)
+			if err != nil || item.Thought.Content != original || item.Thought.TendCounter != 0 {
+				t.Fatalf("original thought changed: err=%v", err)
+			}
+		})
+	}
+}
+
+func TestBloomRejectsLossyPasteWithoutChangingDraft(t *testing.T) {
+	m := press(newTestModel(t), runeKey('a'))
+	m.addBox.SetValue("keep this")
+	next, _ := m.Update(tea.PasteMsg{Content: strings.Repeat("\n", 10000) + "tail"})
+	m = next.(Model)
+	if m.addBox.Value() != "keep this" || !strings.Contains(m.status, "Paste not inserted") {
+		t.Fatalf("paste changed draft: status=%q", m.status)
+	}
+	next, _ = m.Update(clipboardPaste{session: m.editSession, field: m.tendFocus, text: "\t"})
+	m = next.(Model)
+	if m.addBox.Value() != "keep this" || !strings.Contains(m.status, "Paste not inserted") {
+		t.Fatalf("clipboard paste changed draft: status=%q", m.status)
+	}
+}
+
+func TestBloomReloadFailureIsVisible(t *testing.T) {
+	db, err := storage.Open(filepath.Join(t.TempDir(), "peony.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	service, err := app.NewForDB(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := NewModel(service)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	m = press(m, runeKey('R'))
+	if !strings.Contains(m.status, "database is closed") {
+		t.Fatalf("reload hid the database error: %q", m.status)
+	}
+}
+
+func TestReadinessTickRefreshesQueueAndSelectedHistory(t *testing.T) {
+	m := newTestModel(t)
+	id, err := m.service.Capture("newly ready")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	m.snapshot.NextReadyAt = now
+	next, tick := m.Update(readinessTick(now))
+	m = next.(Model)
+	if tick == nil || m.selectedID() != id || len(m.detailEvents) != 1 || m.detailEvents[0].Kind != "captured" {
+		t.Fatalf("readiness tick: selected=%d, events=%+v, tick scheduled=%t", m.selectedID(), m.detailEvents, tick != nil)
+	}
+}
+
+func TestCommandBarIsCaseInsensitiveAndUsesBloomSyntax(t *testing.T) {
+	m := newTestModel(t)
+
+	m = runCommand(m, "VERSION")
+	if text := outputText(m); !strings.Contains(text, "peony ") || strings.Contains(text, "Peony ") {
+		t.Fatalf("version output = %q, want lowercase peony invocation", text)
+	}
+
+	m = runCommand(m, "HELP VIEW")
+	text := outputText(m)
+	if !strings.Contains(text, ":view") {
+		t.Fatalf("help output = %q, want Bloom invocation :view", text)
+	}
+	if strings.Contains(text, "peony view") {
+		t.Fatalf("help output = %q, should not show the shell invocation inside Bloom", text)
+	}
+}
+
 func TestReleasePermanentConfirmation(t *testing.T) {
-	withSettleDuration(t, 0)
 	m := newTestModel(t)
 	if _, err := m.service.Capture("first"); err != nil {
 		t.Fatalf("capture first: %v", err)
 	}
-	if _, err := m.service.Capture("second"); err != nil {
+	secondID, err := m.service.Capture("second")
+	if err != nil {
 		t.Fatalf("capture second: %v", err)
 	}
 	m.reloadPreserving(1)
@@ -621,8 +729,8 @@ func TestReleasePermanentConfirmation(t *testing.T) {
 	if len(m.snapshot.Thoughts) != 1 {
 		t.Fatalf("thought count after release = %d, want 1", len(m.snapshot.Thoughts))
 	}
-	if got := m.snapshot.Thoughts[0].Thought.ID; got != 1 {
-		t.Fatalf("remaining id = %d, want reindexed 1", got)
+	if got := m.snapshot.Thoughts[0].Thought.ID; got != secondID {
+		t.Fatalf("remaining ID = %d, want %d", got, secondID)
 	}
 	if got := m.snapshot.Thoughts[0].Thought.Content; got != "second" {
 		t.Fatalf("remaining content = %q, want second", got)

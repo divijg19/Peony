@@ -4,42 +4,45 @@ import (
 	"bufio"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/charmbracelet/x/term"
+	"github.com/divijg19/peony/internal/config"
 	"github.com/divijg19/peony/internal/core"
 	"github.com/divijg19/peony/internal/storage"
+	"github.com/divijg19/peony/internal/textutil"
 	"github.com/divijg19/peony/internal/tui"
+	"github.com/divijg19/peony/internal/version"
 )
-
-// Version is the current CLI version string.
-const Version = "v0.4"
 
 // PrintHelp prints the CLI usage and examples.
 func PrintHelp() {
-	fmt.Print(`Peony: a calm holding space for unfinished thoughts
+	fmt.Print(`peony: a calm holding space for unfinished thoughts
 
 Usage:
   peony <command> [args]
 
 Commands:
-  help, h        Show this help or detailed help for a command
-  version, -v    Show version
-  add, a         Capture a thought
-  view, v        View the list of thoughts or a thought by id
-  tend, t        List thoughts which are ready to be tended
-  release, r     Clears a thought from peony
-  evolve, e      Passes a thought into peony wider integration
-  config, c      View and edit defaults for peony
-  tui            Open the Peony terminal garden
+  help, h, -h, --help       Show this help or detailed help for a command
+  version, -v, --version    Show version
+  add, a                   Capture a thought
+  view, v                  View the list of thoughts or a thought by id
+  tend, t                  List thoughts which are ready to be tended
+  release, r               Permanently release a thought
+  evolve, e                Mark a thought as evolved
+  config, c                View and edit defaults for Peony
+  tui                      Open Bloom, the Peony terminal garden
 
 Syntax:
   peony add [content]
-  peony view [id]
-  peony view [filter]
+  peony view [id|filter]
   peony tend [id]
+  peony release <id>
+  peony evolve [id]
   peony config [setting]
   peony tui
 
@@ -51,51 +54,53 @@ Examples:
   peony tui
   bloom  (if installed as an optional shell alias)
 
+The command name is always lowercase: peony
+
 For detailed help on a command:
   peony help <command>
 `)
 }
 
-// openStore opens the SQLite-backed store and returns a close function.
+// openStore opens the configured SQLite-backed store and returns a close function.
 func openStore() (*storage.Store, func(), error) {
-	var err error
-
-	var dbPath string
-	dbPath, err = storage.ResolveDBPath()
+	cfg, err := config.Load()
 	if err != nil {
-		return nil, nil, fmt.Errorf("resolve db path: %w", err)
+		return nil, nil, fmt.Errorf("config: %w", err)
 	}
-
-	sqlDB, err := storage.Open(dbPath)
+	st, closeDB, err := storage.OpenDefault()
 	if err != nil {
-		return nil, nil, fmt.Errorf("open db: %w", err)
+		return nil, nil, err
 	}
+	st.SetSettleDuration(config.SettleDuration(cfg))
+	return st, closeDB, nil
+}
 
-	var st *storage.Store
-	st, err = storage.New(sqlDB)
-	if err != nil {
-		_ = sqlDB.Close()
-		return nil, nil, fmt.Errorf("new store: %w", err)
+func printReadyNotice(st *storage.Store) {
+	n, err := st.CountTendReady()
+	if err == nil && st.DidCountTendChange(n) && n > 0 {
+		fmt.Fprintf(os.Stderr, "🌱 %d thoughts feel ready for tending. Run: peony tend\n", n)
 	}
-
-	closeFn := func() {
-		_ = sqlDB.Close()
-	}
-	return st, closeFn, nil
 }
 
 // cmdAdd captures a thought and appends the initial captured event.
 func cmdAdd(args []string) int {
 	content := strings.TrimSpace(strings.Join(args, " "))
-	if content == "" {
-		fmt.Print("What would you like to hold? ")
-		reader := bufio.NewReader(os.Stdin)
-		line, err := reader.ReadString('\n')
-		if err != nil {
+	if len(args) == 0 {
+		var input string
+		var err error
+		if term.IsTerminal(os.Stdin.Fd()) {
+			fmt.Print("What would you like to hold? ")
+			input, err = bufio.NewReader(os.Stdin).ReadString('\n')
+		} else {
+			var data []byte
+			data, err = io.ReadAll(os.Stdin)
+			input = string(data)
+		}
+		if err != nil && !errors.Is(err, io.EOF) {
 			fmt.Fprintf(os.Stderr, "add: read: %v\n", err)
 			return 1
 		}
-		content = strings.TrimSpace(line)
+		content = strings.TrimSpace(input)
 	}
 
 	if content == "" {
@@ -110,17 +115,9 @@ func cmdAdd(args []string) int {
 	}
 	defer closeDB()
 
-	var id int64
-	id, err = st.CreateThought(content)
+	id, err := st.CaptureThought(content)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "add: %v\n", err)
-		return 1
-	}
-
-	next := core.StateCaptured
-	err = st.AppendEvent(id, "captured", nil, &next, nil)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "add: append event: %v\n", err)
 		return 1
 	}
 
@@ -130,7 +127,6 @@ func cmdAdd(args []string) int {
 
 // cmdView shows a paginated list of thoughts or a single thought with its event history.
 func cmdView(args []string) int {
-
 	if len(args) == 0 {
 		st, closeDB, err := openStore()
 		if err != nil {
@@ -139,69 +135,8 @@ func cmdView(args []string) int {
 		}
 		defer closeDB()
 
-		reader := bufio.NewReader(os.Stdin)
-		pageSize := 10
-		page := 0
-
-		overview := func(s string) string {
-			s = strings.ReplaceAll(s, "\n", " ")
-			s = strings.TrimSpace(s)
-			const max = 80
-			if len(s) <= max {
-				return s
-			}
-			return s[:max-1] + "…"
-		}
-
-		for {
-			offset := page * pageSize
-			thoughts, err := st.ListThoughtsByPagination(pageSize, offset)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "view: %v\n", err)
-				return 1
-			}
-
-			if len(thoughts) == 0 {
-				if page == 0 {
-					fmt.Println("No thoughts yet.")
-					return 0
-				}
-				page--
-				continue
-			}
-
-			fmt.Printf("Page %d\n", page+1)
-			fmt.Printf("%-6s %-10s %-5s %-20s %s\n", "ID", "STATE", "TEND", "UPDATED", "OVERVIEW")
-			for _, th := range thoughts {
-				fmt.Printf("%-6d %-10s %-5d %-20s %s\n",
-					th.ID,
-					th.CurrentState,
-					th.TendCounter,
-					th.UpdatedAt.UTC().Format("2006-01-02 15:04"),
-					overview(th.Content),
-				)
-			}
-
-			fmt.Print("[n]ext, [p]rev, [q]uit: ")
-			line, err := reader.ReadString('\n')
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "view: read: %v\n", err)
-				return 1
-			}
-
-			switch strings.ToLower(strings.TrimSpace(line)) {
-			case "q":
-				return 0
-			case "p":
-				if page > 0 {
-					page--
-				}
-			default:
-				if len(thoughts) == pageSize {
-					page++
-				}
-			}
-		}
+		printReadyNotice(st)
+		return paginateThoughts(bufio.NewReader(os.Stdin), 10, 80, st.ListThoughtsByPagination)
 	}
 	if len(args) == 1 {
 		if id, err := strconv.ParseInt(args[0], 10, 64); err == nil && id > 0 {
@@ -218,6 +153,7 @@ func cmdView(args []string) int {
 				return 1
 			}
 
+			printReadyNotice(st)
 			fmt.Printf("#%d  %s  (tends: %d)\n", thought.ID, thought.CurrentState, thought.TendCounter)
 
 			now := time.Now().UTC()
@@ -264,7 +200,7 @@ func cmdView(args []string) int {
 				}
 			case core.StateTended:
 				fmt.Println("Needs resolution: rest/evolve/release/archive")
-			case core.StateEvolved, core.StateReleased, core.StateArchived:
+			case core.StateEvolved, core.StateArchived:
 				fmt.Printf("Terminal: %s\n", thought.CurrentState)
 			default:
 				fmt.Printf("State: %s\n", thought.CurrentState)
@@ -324,15 +260,10 @@ func cmdView(args []string) int {
 			}
 			return 0
 		}
-		filter := strings.TrimSpace(strings.Join(args, " "))
-		if after, ok := strings.CutPrefix(filter, "--"); ok {
-			filter = after
-		}
+		filter := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(args[0]), "--"))
 
-		switch filter {
-		case "captured", "resting", "tended", "evolved", "released", "archived":
-
-		default:
+		state, ok := core.ParseState(filter)
+		if !ok {
 			fmt.Fprintln(os.Stderr, "view: invalid filter")
 			return 2
 		}
@@ -343,71 +274,74 @@ func cmdView(args []string) int {
 		}
 		defer closeDB()
 
-		reader := bufio.NewReader(os.Stdin)
-		pageSize := 10
-		page := 0
+		printReadyNotice(st)
+		return paginateThoughts(bufio.NewReader(os.Stdin), 10, 80, func(limit, offset int) ([]core.Thought, error) {
+			return st.FilterViewByPagination(limit, offset, state)
+		})
+	}
+	fmt.Fprintln(os.Stderr, "view: usage: `peony view [id|filter]`")
+	return 2
+}
 
-		overview := func(s string) string {
-			s = strings.ReplaceAll(s, "\n", " ")
-			s = strings.TrimSpace(s)
-			const max = 80
-			if len(s) <= max {
-				return s
-			}
-			return s[:max-1] + "…"
+// paginateThoughts renders a page of thoughts and lets the reader move through them.
+// It requests one row beyond the page size so the last page does not bounce.
+func paginateThoughts(reader *bufio.Reader, pageSize, overviewWidth int, fetch func(limit, offset int) ([]core.Thought, error)) int {
+	page := 0
+	for {
+		thoughts, err := fetch(pageSize+1, page*pageSize)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		hasNext := len(thoughts) > pageSize
+		if hasNext {
+			thoughts = thoughts[:pageSize]
 		}
 
-		for {
-			offset := page * pageSize
-			thoughts, err := st.FilterViewByPagination(pageSize, offset, filter)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "view: %v\n", err)
-				return 1
-			}
-
-			if len(thoughts) == 0 {
-				if page == 0 {
-					fmt.Println("No thoughts yet.")
-					return 0
-				}
-				page--
-				continue
-			}
-
-			fmt.Printf("Page %d\n", page+1)
-			fmt.Printf("%-6s %-10s %-5s %-20s %s\n", "ID", "STATE", "TEND", "UPDATED", "OVERVIEW")
-			for _, th := range thoughts {
-				fmt.Printf("%-6d %-10s %-5d %-20s %s\n",
-					th.ID,
-					th.CurrentState,
-					th.TendCounter,
-					th.UpdatedAt.UTC().Format("2006-01-02 15:04"),
-					overview(th.Content),
-				)
-			}
-
-			fmt.Print("[n]ext, [p]rev, [q]uit: ")
-			line, err := reader.ReadString('\n')
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "view: read: %v\n", err)
-				return 1
-			}
-
-			switch strings.ToLower(strings.TrimSpace(line)) {
-			case "q":
+		if len(thoughts) == 0 {
+			if page == 0 {
+				fmt.Println("No thoughts to show yet.")
 				return 0
-			case "p":
-				if page > 0 {
-					page--
-				}
-			default:
-				if len(thoughts) == pageSize {
-					page++
-				}
+			}
+			page--
+			continue
+		}
+
+		fmt.Printf("Page %d\n", page+1)
+		fmt.Printf("%-6s %-10s %-5s %-20s %s\n", "ID", "STATE", "TEND", "UPDATED", "OVERVIEW")
+		for _, th := range thoughts {
+			fmt.Printf("%-6d %-10s %-5d %-20s %s\n",
+				th.ID,
+				th.CurrentState,
+				th.TendCounter,
+				th.UpdatedAt.UTC().Format("2006-01-02 15:04"),
+				textutil.Overview(th.Content, overviewWidth),
+			)
+		}
+
+		fmt.Print("[n]ext, [p]rev, [q]uit: ")
+		line, err := reader.ReadString('\n')
+		if errors.Is(err, io.EOF) && line == "" {
+			return 0
+		}
+		if err != nil && !errors.Is(err, io.EOF) {
+			fmt.Fprintf(os.Stderr, "read page command: %v\n", err)
+			return 1
+		}
+
+		switch strings.ToLower(strings.TrimSpace(line)) {
+		case "q":
+			return 0
+		case "p":
+			if page > 0 {
+				page--
+			}
+		default:
+			if hasNext {
+				page++
 			}
 		}
 	}
-	return 0
 }
 
 // cmdTend lists eligible thoughts or runs the interactive tend flow for a specific thought ID.
@@ -420,69 +354,7 @@ func cmdTend(args []string) int {
 		}
 		defer closeDB()
 
-		reader := bufio.NewReader(os.Stdin)
-		pageSize := 10
-		page := 0
-
-		overview := func(s string) string {
-			s = strings.ReplaceAll(s, "\n", " ")
-			s = strings.TrimSpace(s)
-			const max = 60
-			if len(s) <= max {
-				return s
-			}
-			return s[:max-1] + "…"
-		}
-
-		for {
-			offset := page * pageSize
-			thoughts, err := st.ListTendThoughtsByPagination(pageSize, offset)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "tend: %v\n", err)
-				return 1
-			}
-
-			if len(thoughts) == 0 {
-				if page == 0 {
-					fmt.Println("No thoughts yet.")
-					return 0
-				}
-				page--
-				continue
-			}
-
-			fmt.Printf("Page %d\n", page+1)
-			fmt.Printf("%-6s %-10s %-5s %-20s %s\n", "ID", "STATE", "TEND", "UPDATED", "OVERVIEW")
-			for _, th := range thoughts {
-				fmt.Printf("%-6d %-10s %-5d %-20s %s\n",
-					th.ID,
-					th.CurrentState,
-					th.TendCounter,
-					th.UpdatedAt.UTC().Format("2006-01-02 15:04"),
-					overview(th.Content),
-				)
-			}
-
-			fmt.Print("[n]ext, [p]rev, [q]uit: ")
-			line, err := reader.ReadString('\n')
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "tend: read: %v\n", err)
-				return 1
-			}
-
-			switch strings.ToLower(strings.TrimSpace(line)) {
-			case "q":
-				return 0
-			case "p":
-				if page > 0 {
-					page--
-				}
-			default:
-				if len(thoughts) == pageSize {
-					page++
-				}
-			}
-		}
+		return paginateThoughts(bufio.NewReader(os.Stdin), 10, 60, st.ListTendThoughtsByPagination)
 	}
 
 	if len(args) == 1 {
@@ -499,7 +371,7 @@ func cmdTend(args []string) int {
 		}
 		defer closeDB()
 
-		thought, _, err := st.GetTendThought(id)
+		thought, err := st.GetTendThought(id)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "tend: %v\n", err)
 			return 1
@@ -507,9 +379,23 @@ func cmdTend(args []string) int {
 
 		reader := bufio.NewReader(os.Stdin)
 
-		editedContent, editedNote, err := OpenEditorWithTemplate(thought.Content, "")
+		draftPath, editedContent, editedNote, err := openTendDraft(thought.Content)
+		draftHandled := false
+		if draftPath != "" {
+			defer func() {
+				if draftHandled {
+					_ = os.Remove(draftPath)
+				} else {
+					fmt.Fprintf(os.Stderr, "tend: draft kept at %s\n", draftPath)
+				}
+			}()
+		}
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "tend: edit: %v\n", err)
+			return 1
+		}
+		if editedContent == nil {
+			fmt.Fprintln(os.Stderr, "tend: edited content is empty")
 			return 1
 		}
 
@@ -519,6 +405,7 @@ func cmdTend(args []string) int {
 			return 1
 		}
 		if !ok {
+			draftHandled = true
 			return 0
 		}
 
@@ -528,38 +415,39 @@ func cmdTend(args []string) int {
 			return 1
 		}
 
-		if editedContent == nil {
-			return 1
-		}
-
-		if err := st.UpdateThoughtContent(id, *editedContent); err != nil {
-			fmt.Fprintf(os.Stderr, "tend: save: %v\n", err)
-			return 1
-		}
-
 		if !mark {
+			if err := st.UpdateThoughtContent(thought, *editedContent); err != nil {
+				fmt.Fprintf(os.Stderr, "tend: save: %v\n", err)
+				return 1
+			}
+			draftHandled = true
 			return 0
 		}
 
-		if err := st.MarkThoughtTended(id, editedNote); err != nil {
+		if err := st.TendThought(thought, *editedContent, editedNote); err != nil {
 			fmt.Fprintf(os.Stderr, "tend: mark tended: %v\n", err)
 			return 1
 		}
+		draftHandled = true
 
-		choice, err := promptChoice(reader, "What would you like to do next?", []string{"rest", "evolve", "release", "archive"})
+		choice, err := promptChoice(reader, "What would you like to do next?", []string{"keep", "rest", "evolve", "release", "archive"})
+		if errors.Is(err, io.EOF) || choice == "keep" {
+			return 0
+		}
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "tend: %v\n", err)
 			return 1
 		}
 
+		if choice == "release" {
+			return confirmRelease(st, reader, id)
+		}
 		var next core.State
 		switch choice {
 		case "rest":
 			next = core.StateResting
 		case "evolve":
 			next = core.StateEvolved
-		case "release":
-			next = core.StateReleased
 		case "archive":
 			next = core.StateArchived
 		default:
@@ -574,7 +462,8 @@ func cmdTend(args []string) int {
 
 		return 0
 	}
-	return 0
+	fmt.Fprintln(os.Stderr, "tend: usage: `peony tend [id]`")
+	return 2
 }
 
 // promptYesNo asks a yes/no question on stdin and returns the user's choice.
@@ -582,7 +471,7 @@ func promptYesNo(reader *bufio.Reader, question string) (bool, error) {
 	for {
 		fmt.Printf("%s [y/n]: ", question)
 		line, err := reader.ReadString('\n')
-		if err != nil {
+		if err != nil && (!errors.Is(err, io.EOF) || line == "") {
 			return false, fmt.Errorf("read: %w", err)
 		}
 		s := strings.ToLower(strings.TrimSpace(line))
@@ -610,7 +499,7 @@ func promptChoice(reader *bufio.Reader, question string, choices []string) (stri
 	for {
 		fmt.Printf("%s (%s): ", question, strings.Join(choices, "/"))
 		line, err := reader.ReadString('\n')
-		if err != nil {
+		if err != nil && (!errors.Is(err, io.EOF) || line == "") {
 			return "", fmt.Errorf("read: %w", err)
 		}
 		s := strings.ToLower(strings.TrimSpace(line))
@@ -641,8 +530,11 @@ func cmdRelease(args []string) int {
 	}
 	defer closeDB()
 
-	reader := bufio.NewReader(os.Stdin)
-	ok, err := promptYesNo(reader, fmt.Sprintf("Release thought #%d? This will delete it.", id))
+	return confirmRelease(st, bufio.NewReader(os.Stdin), id)
+}
+
+func confirmRelease(st *storage.Store, reader *bufio.Reader, id int64) int {
+	ok, err := promptYesNo(reader, fmt.Sprintf("Release thought #%d? This deletes the thought and its history.", id))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "release: %v\n", err)
 		return 1
@@ -651,17 +543,13 @@ func cmdRelease(args []string) int {
 		return 0
 	}
 
-	if err := st.ReleaseThought(id); err != nil {
+	if err := st.Release(id); err != nil {
 		fmt.Fprintf(os.Stderr, "release: %v\n", err)
 		return 1
 	}
 
-	if err := st.ReindexThoughtIDs(); err != nil {
-		fmt.Fprintf(os.Stderr, "release: reindex ids: %v\n", err)
-		return 1
-	}
-
 	fmt.Printf("Released #%d.\n", id)
+	printReadyNotice(st)
 	return 0
 }
 
@@ -675,70 +563,10 @@ func cmdEvolve(args []string) int {
 		}
 		defer closeDB()
 
-		reader := bufio.NewReader(os.Stdin)
-		pageSize := 10
-		page := 0
-
-		overview := func(s string) string {
-			s = strings.ReplaceAll(s, "\n", " ")
-			s = strings.TrimSpace(s)
-			const max = 60
-			if len(s) <= max {
-				return s
-			}
-			return s[:max-1] + "…"
-		}
-
-		for {
-			offset := page * pageSize
-			filter := "evolved"
-			thoughts, err := st.FilterViewByPagination(pageSize, offset, filter)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "evolve: %v\n", err)
-				return 1
-			}
-
-			if len(thoughts) == 0 {
-				if page == 0 {
-					fmt.Println("No thoughts yet.")
-					return 0
-				}
-				page--
-				continue
-			}
-
-			fmt.Printf("Page %d\n", page+1)
-			fmt.Printf("%-6s %-10s %-5s %-20s %s\n", "ID", "STATE", "TEND", "UPDATED", "OVERVIEW")
-			for _, th := range thoughts {
-				fmt.Printf("%-6d %-10s %-5d %-20s %s\n",
-					th.ID,
-					th.CurrentState,
-					th.TendCounter,
-					th.UpdatedAt.UTC().Format("2006-01-02 15:04"),
-					overview(th.Content),
-				)
-			}
-
-			fmt.Print("[n]ext, [p]rev, [q]uit: ")
-			line, err := reader.ReadString('\n')
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "evolve: read: %v\n", err)
-				return 1
-			}
-
-			switch strings.ToLower(strings.TrimSpace(line)) {
-			case "q":
-				return 0
-			case "p":
-				if page > 0 {
-					page--
-				}
-			default:
-				if len(thoughts) == pageSize {
-					page++
-				}
-			}
-		}
+		printReadyNotice(st)
+		return paginateThoughts(bufio.NewReader(os.Stdin), 10, 60, func(limit, offset int) ([]core.Thought, error) {
+			return st.FilterViewByPagination(limit, offset, core.StateEvolved)
+		})
 	}
 	if len(args) == 1 {
 		id, err := strconv.ParseInt(args[0], 10, 64)
@@ -754,14 +582,17 @@ func cmdEvolve(args []string) int {
 		}
 		defer closeDB()
 
-		if err := st.ToEvolve(id); err != nil {
+		if err := st.Evolve(id); err != nil {
 			fmt.Fprintf(os.Stderr, "evolve: %v\n", err)
 			return 1
 		}
 
 		fmt.Printf("Evolved #%d.\n", id)
+		printReadyNotice(st)
+		return 0
 	}
-	return 0
+	fmt.Fprintln(os.Stderr, "evolve: usage: `peony evolve [id]`")
+	return 2
 }
 
 func cmdHelp(args []string) int {
@@ -770,10 +601,10 @@ func cmdHelp(args []string) int {
 		return 0
 	}
 
-	filter := strings.TrimPrefix(args[0], "--")
+	filter := strings.ToLower(strings.TrimPrefix(args[0], "--"))
 
 	switch filter {
-	case "add", "--add":
+	case "add":
 		fmt.Print(`peony add — capture a thought
 
 Description:
@@ -791,12 +622,12 @@ Examples:
 
 `)
 
-	case "view", "--view":
+	case "view":
 		fmt.Print(`peony view — view thoughts
 
 Description:
   View a paginated list of thoughts, a single thought by ID, or filter by state.
-  Without arguments, shows all non-archived thoughts.
+  Without arguments, shows every thought.
 
 Syntax:
   peony view [id]
@@ -804,7 +635,7 @@ Syntax:
   peony v [id]
 
 Filters:
-  captured, resting, tended, evolved, released, archived
+  captured, resting, tended, evolved, archived
 
 Examples:
   peony view
@@ -814,7 +645,7 @@ Examples:
 
 `)
 
-	case "tend", "--tend":
+	case "tend":
 		fmt.Print(`peony tend — work with thoughts ready for tending
 
 Description:
@@ -831,7 +662,7 @@ Examples:
 
 `)
 
-	case "release", "--release":
+	case "release":
 		fmt.Print(`peony release — remove a thought permanently
 
 Description:
@@ -848,7 +679,7 @@ Examples:
 
 `)
 
-	case "evolve", "--evolve":
+	case "evolve":
 		fmt.Print(`peony evolve — mark a thought as evolved
 
 Description:
@@ -866,7 +697,7 @@ Examples:
 
 `)
 
-	case "config", "--config":
+	case "config":
 		fmt.Print(`peony config — view and configure defaults
 
 Description:
@@ -876,17 +707,47 @@ Syntax:
   peony config
   peony c
   peony config [--editor | editor]
-  peony config [--settleDuration | settleDuration] 
+  peony config [--settle-duration | settle-duration] [duration]
 
 Examples:
   peony config
   peony config --editor
-  peony config settleDuration 24h
-  peony c settleDuration
+  peony config settle-duration 24h
+  peony c --settle-duration=6h
 
 `)
 
-	case "tui", "--tui":
+	case "help":
+		fmt.Print(`peony help — show help
+
+Description:
+  Prints the command overview, or detailed help for one command.
+
+Syntax:
+  peony help
+  peony help <command>
+  peony h <command>
+
+Examples:
+  peony help
+  peony help view
+
+`)
+
+	case "version":
+		fmt.Print(`peony version — show version
+
+Description:
+  Prints the version of the peony command.
+
+Syntax:
+  peony version
+  peony -v
+  peony --version
+
+`)
+
+	case "tui":
 		fmt.Print(`peony tui — open Bloom, the terminal garden
 
 Description:
@@ -913,48 +774,26 @@ Examples:
 	return 0
 }
 
-// TUIRunner is the function used by RunPeony to start Bloom.
+// TUIRunner is the function used by Run to start Bloom.
 // Tests may replace it to verify dispatch without starting an interactive program.
 var TUIRunner = tui.Run
 
-// RunPeony dispatches CLI commands to their corresponding handlers.
-func RunPeony(args []string) int {
+// Run dispatches CLI commands to their corresponding handlers.
+func Run(args []string) int {
 	if len(args) == 0 {
 		PrintHelp()
 		return 0
 	}
 
-	_, _ = loadRuntimeConfig()
-
-	cmd := args[0]
+	cmd := strings.ToLower(args[0])
 	rest := args[1:]
 
-	// Print only when the eligible count changes, and only for classic commands.
-	shouldPrintNotice := false
 	switch cmd {
-	case "view", "v", "release", "r", "evolve", "e", "configure", "config", "c":
-		shouldPrintNotice = true
-	}
-	if shouldPrintNotice {
-		st, closeDB, err := openStore()
-		if err == nil {
-			defer closeDB()
-			n, err := st.CountTendReady()
-			if err == nil && n > 0 {
-				changed := st.DidCountTendChange(n)
-				if changed {
-					fmt.Fprintf(os.Stderr, "🌱 %d thoughts feel ready for tending. Run: peony tend\n", n)
-				}
-			}
-		}
-	}
-
-	switch cmd {
-	case "help", "h":
+	case "help", "h", "-h", "--help":
 		return cmdHelp(rest)
 
-	case "version", "-v":
-		fmt.Println("Peony " + Version)
+	case "version", "-v", "--version":
+		fmt.Println("peony " + version.Current())
 		return 0
 
 	case "add", "a":
@@ -983,7 +822,7 @@ func RunPeony(args []string) int {
 		return TUIRunner()
 
 	default:
-		fmt.Fprintf(os.Stderr, "Unknown command: %s\n", cmd)
+		fmt.Fprintf(os.Stderr, "Unknown command: %s\n", args[0])
 		PrintHelp()
 		return 2
 	}

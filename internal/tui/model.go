@@ -2,13 +2,17 @@ package tui
 
 import (
 	"fmt"
+	"os"
 	"strings"
+	"time"
 
-	"github.com/charmbracelet/bubbles/textarea"
-	"github.com/charmbracelet/bubbles/textinput"
-	tea "github.com/charmbracelet/bubbletea"
+	"charm.land/bubbles/v2/textarea"
+	"charm.land/bubbles/v2/textinput"
+	tea "charm.land/bubbletea/v2"
+	"github.com/atotto/clipboard"
 
 	"github.com/divijg19/peony/internal/app"
+	"github.com/divijg19/peony/internal/config"
 	"github.com/divijg19/peony/internal/core"
 )
 
@@ -66,16 +70,23 @@ var filterKinds = []FilterKind{FilterReady, FilterResting, FilterAll}
 
 // Run opens Bloom, Peony's full-screen terminal space.
 func Run() int {
+	cfg, err := config.Load()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "tui: config: %v\n", err)
+		return 1
+	}
+
 	service, closeFn, err := app.OpenDefault()
 	if err != nil {
-		fmt.Printf("tui: %v\n", err)
+		fmt.Fprintf(os.Stderr, "tui: %v\n", err)
 		return 1
 	}
 	defer closeFn()
+	service.SetSettleDuration(config.SettleDuration(cfg))
 
-	program := tea.NewProgram(NewModel(service), tea.WithAltScreen())
+	program := tea.NewProgram(NewModel(service))
 	if _, err := program.Run(); err != nil {
-		fmt.Printf("tui: %v\n", err)
+		fmt.Fprintf(os.Stderr, "tui: %v\n", err)
 		return 1
 	}
 	return 0
@@ -106,12 +117,12 @@ func NewModel(service *app.Service) Model {
 	m.search = textinput.New()
 	m.search.Placeholder = "search thoughts, states, notes, or ids"
 	m.search.CharLimit = 120
-	m.search.Width = 44
+	m.search.SetWidth(44)
 
 	m.command = textinput.New()
 	m.command.Placeholder = "type a Bloom command"
 	m.command.CharLimit = 120
-	m.command.Width = 44
+	m.command.SetWidth(44)
 
 	m.reloadPreserving(0)
 	m.ensureUsableSelection()
@@ -127,16 +138,17 @@ type Model struct {
 	height int
 	focus  PaneFocus
 
-	filter           FilterKind
-	filterIndex      int
-	query            string
-	status           string
-	output           CommandResult
-	pendingReleaseID int64
+	filter         FilterKind
+	filterIndex    int
+	query          string
+	status         string
+	output         CommandResult
+	pendingRelease core.Thought
 
 	selected     int
 	queueOffset  int
 	detailOffset int
+	detailEvents []core.Event
 
 	snapshot app.BloomSnapshot
 
@@ -144,7 +156,8 @@ type Model struct {
 	tendContent textarea.Model
 	tendNote    textarea.Model
 	tendFocus   int
-	tendID      int64
+	tendTarget  core.Thought
+	editSession uint64
 	search      textinput.Model
 	command     textinput.Model
 
@@ -156,19 +169,46 @@ type Model struct {
 
 // Init implements tea.Model.
 func (m Model) Init() tea.Cmd {
-	return nil
+	return tickReadiness()
+}
+
+type readinessTick time.Time
+
+type clipboardPaste struct {
+	session uint64
+	field   int
+	text    string
+	err     error
+}
+
+func tickReadiness() tea.Cmd {
+	return tea.Tick(time.Second, func(now time.Time) tea.Msg { return readinessTick(now) })
 }
 
 // Update implements tea.Model.
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
+	case clipboardPaste:
+		if m.editSession != msg.session || m.tendFocus != msg.field || m.activeTextArea() == nil {
+			return m, nil
+		}
+		if msg.err != nil {
+			m.status = fmt.Sprintf("Clipboard: %v", msg.err)
+			return m, nil
+		}
+		return m.updateInput(tea.PasteMsg{Content: msg.text})
+	case readinessTick:
+		if !m.snapshot.NextReadyAt.IsZero() && !time.Time(msg).Before(m.snapshot.NextReadyAt) {
+			m.reloadPreserving(m.selectedID())
+		}
+		return m, tickReadiness()
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
 		m.resizeInputs()
 		m.ensureQueueVisible()
 		return m, nil
-	case tea.KeyMsg:
+	case tea.KeyPressMsg:
 		switch m.mode {
 		case ModeCapture:
 			return m.updateCapture(msg)
@@ -188,10 +228,64 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m.updateBrowse(msg)
 		}
 	}
-	return m, nil
+	return m.updateInput(msg)
 }
 
-func (m Model) updateBrowse(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+func (m Model) updateInput(msg tea.Msg) (tea.Model, tea.Cmd) {
+	var cmd tea.Cmd
+	if area := m.activeTextArea(); area != nil {
+		switch input := msg.(type) {
+		case tea.KeyPressMsg:
+			if input.String() == "ctrl+v" {
+				session, field := m.editSession, m.tendFocus
+				return m, func() tea.Msg {
+					text, err := clipboard.ReadAll()
+					return clipboardPaste{session: session, field: field, text: text, err: err}
+				}
+			}
+		case tea.PasteMsg:
+			// Test with a separate widget: Update can remove a selection and
+			// insert only part of a paste when the widget's limit is reached.
+			remaining := area.Value()
+			if area.HasSelection() {
+				remaining = strings.Replace(remaining, area.SelectedText(), "", 1)
+			}
+			probe := textarea.New()
+			probe.CharLimit = area.CharLimit
+			probe.SetValue(remaining + input.Content)
+			if probe.Value() != remaining+input.Content {
+				m.status = "Paste not inserted: Bloom can't preserve this text."
+				return m, nil
+			}
+			m.status = ""
+		}
+		*area, cmd = area.Update(msg)
+		return m, cmd
+	}
+	switch m.mode {
+	case ModeSearch:
+		m.search, cmd = m.search.Update(msg)
+	case ModeCommand:
+		m.command, cmd = m.command.Update(msg)
+	}
+	return m, cmd
+}
+
+func (m *Model) activeTextArea() *textarea.Model {
+	switch m.mode {
+	case ModeCapture:
+		return &m.addBox
+	case ModeTend:
+		if m.tendFocus == 0 {
+			return &m.tendContent
+		}
+		return &m.tendNote
+	default:
+		return nil
+	}
+}
+
+func (m Model) updateBrowse(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	if m.focus == FocusOutput {
 		return m.updateOutputFocus(msg)
 	}
@@ -249,14 +343,11 @@ func (m Model) updateBrowse(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		m.applyFilterIndex(idx)
 	case "R":
-		m.reloadPreserving(m.selectedID())
-		m.status = "Bloom refreshed."
+		if m.reloadPreserving(m.selectedID()) {
+			m.status = "Bloom refreshed."
+		}
 	case "a":
-		m.mode = ModeCapture
-		m.focus = FocusPrompt
-		m.addBox.Reset()
-		m.addBox.Focus()
-		m.status = ""
+		m.startCapture()
 	case "/":
 		m.mode = ModeSearch
 		m.focus = FocusPrompt
@@ -283,10 +374,10 @@ func (m Model) updateBrowse(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "e":
 		m.evolveSelected()
 	case "x":
-		if m.hasSelection() {
-			m.mode = ModeReleaseConfirm
-			m.focus = FocusPrompt
-			m.status = ""
+		if item, ok := m.selectedItem(); ok {
+			m.confirmRelease(item.Thought)
+		} else {
+			m.status = "No thought selected."
 		}
 	case "A":
 		m.archiveSelected()
@@ -294,7 +385,16 @@ func (m Model) updateBrowse(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-func (m Model) updateCapture(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+func (m *Model) startCapture() {
+	m.editSession++
+	m.mode = ModeCapture
+	m.focus = FocusPrompt
+	m.addBox.Reset()
+	m.addBox.Focus()
+	m.status = ""
+}
+
+func (m Model) updateCapture(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "esc":
 		m.addBox.Blur()
@@ -311,17 +411,14 @@ func (m Model) updateCapture(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.mode = ModeBrowse
 		m.focus = FocusQueue
 		m.addBox.Blur()
-		m.reloadPreserving(id)
-		m.status = fmt.Sprintf("Saved as #%d.", id)
+		m.refreshAfterChange(id, fmt.Sprintf("Saved as #%d.", id))
 		return m, nil
 	}
 
-	var cmd tea.Cmd
-	m.addBox, cmd = m.addBox.Update(msg)
-	return m, cmd
+	return m.updateInput(msg)
 }
 
-func (m Model) updateSearch(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+func (m Model) updateSearch(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "esc":
 		m.mode = ModeBrowse
@@ -335,7 +432,9 @@ func (m Model) updateSearch(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.mode = ModeBrowse
 		m.focus = FocusQueue
 		m.search.Blur()
-		m.reloadPreserving(0)
+		if !m.reloadPreserving(0) {
+			return m, nil
+		}
 		if m.query == "" {
 			m.status = "Search cleared."
 			m.clearOutput()
@@ -357,12 +456,10 @@ func (m Model) updateSearch(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
-	var cmd tea.Cmd
-	m.search, cmd = m.search.Update(msg)
-	return m, cmd
+	return m.updateInput(msg)
 }
 
-func (m Model) updateCommand(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+func (m Model) updateCommand(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "esc":
 		m.mode = ModeBrowse
@@ -392,12 +489,10 @@ func (m Model) updateCommand(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
-	var cmd tea.Cmd
-	m.command, cmd = m.command.Update(msg)
-	return m, cmd
+	return m.updateInput(msg)
 }
 
-func (m Model) updateOutputFocus(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+func (m Model) updateOutputFocus(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "esc", "ctrl+o":
 		m.closeOutput()
@@ -426,7 +521,7 @@ func (m Model) updateOutputFocus(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-func (m Model) updateFilter(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+func (m Model) updateFilter(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "esc":
 		m.mode = ModeBrowse
@@ -447,7 +542,7 @@ func (m Model) updateFilter(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-func (m Model) updateHelp(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+func (m Model) updateHelp(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "esc", "?", "q", "enter":
 		m.mode = ModeBrowse
@@ -457,11 +552,12 @@ func (m Model) updateHelp(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-func (m Model) updateTend(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+func (m Model) updateTend(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "esc":
 		m.mode = ModeBrowse
 		m.focus = FocusQueue
+		m.tendTarget = core.Thought{}
 		m.tendContent.Blur()
 		m.tendNote.Blur()
 		m.status = "Tend cancelled."
@@ -471,72 +567,58 @@ func (m Model) updateTend(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.focusTendInput()
 		return m, nil
 	case "ctrl+s":
-		id := m.tendID
-		if id == 0 {
-			id = m.selectedID()
-		}
-		if id == 0 {
-			m.mode = ModeBrowse
-			m.focus = FocusQueue
-			return m, nil
-		}
+		id := m.tendTarget.ID
 		noteValue := strings.TrimSpace(m.tendNote.Value())
 		var note *string
 		if noteValue != "" {
 			note = &noteValue
 		}
-		if err := m.service.Tend(id, m.tendContent.Value(), note); err != nil {
+		if err := m.service.Tend(m.tendTarget, m.tendContent.Value(), note); err != nil {
 			m.status = err.Error()
 			return m, nil
 		}
 		m.mode = ModeBrowse
 		m.focus = FocusQueue
-		m.tendID = 0
+		m.tendTarget = core.Thought{}
 		m.tendContent.Blur()
 		m.tendNote.Blur()
-		m.reloadPreserving(id)
-		m.status = "Choose rest, evolve, archive, or release when it feels resolved."
+		m.refreshAfterChange(id, "Thought tended.")
 		return m, nil
 	}
 
-	var cmd tea.Cmd
-	if m.tendFocus == 0 {
-		m.tendContent, cmd = m.tendContent.Update(msg)
-	} else {
-		m.tendNote, cmd = m.tendNote.Update(msg)
-	}
-	return m, cmd
+	return m.updateInput(msg)
 }
 
-func (m Model) updateReleaseConfirm(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+func (m Model) updateReleaseConfirm(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "y", "Y":
-		id := m.releaseTargetID()
-		if id == 0 {
-			m.mode = ModeBrowse
-			m.focus = FocusQueue
-			return m, nil
-		}
+		id := m.pendingRelease.ID
+		m.pendingRelease = core.Thought{}
+		m.mode = ModeBrowse
+		m.focus = FocusQueue
 		oldIndex := m.selected
 		if err := m.service.ReleasePermanent(id); err != nil {
 			m.status = err.Error()
-			m.mode = ModeBrowse
-			m.focus = FocusQueue
 			return m, nil
 		}
-		m.mode = ModeBrowse
-		m.focus = FocusQueue
-		m.pendingReleaseID = 0
-		m.reloadPreserving(0)
-		m.selectIndex(oldIndex)
-		m.status = fmt.Sprintf("Released #%d permanently.", id)
+		selectedID := m.selectedID()
+		if m.refreshAfterChange(selectedID, fmt.Sprintf("Released #%d permanently.", id)) && selectedID == id {
+			m.selectIndex(oldIndex)
+		}
 	case "n", "N", "esc":
 		m.mode = ModeBrowse
 		m.focus = FocusQueue
-		m.pendingReleaseID = 0
+		m.pendingRelease = core.Thought{}
 		m.status = "Release cancelled."
 	}
 	return m, nil
+}
+
+func (m *Model) confirmRelease(thought core.Thought) {
+	m.pendingRelease = thought
+	m.mode = ModeReleaseConfirm
+	m.focus = FocusPrompt
+	m.status = ""
 }
 
 func (m *Model) startTend() {
@@ -549,14 +631,24 @@ func (m *Model) startTend() {
 		m.status = "This thought is still settling."
 		return
 	}
+	m.editThought(item.Thought)
+}
+
+func (m *Model) editThought(thought core.Thought) bool {
+	m.tendContent.SetValue(thought.Content)
+	if m.tendContent.Value() != thought.Content {
+		m.status = fmt.Sprintf("Bloom can't preserve this thought. Use peony tend %d.", thought.ID)
+		return false
+	}
+	m.editSession++
 	m.mode = ModeTend
 	m.focus = FocusPrompt
-	m.tendID = item.Thought.ID
+	m.tendTarget = thought
 	m.tendFocus = 0
-	m.tendContent.SetValue(item.Thought.Content)
 	m.tendNote.Reset()
 	m.focusTendInput()
 	m.status = ""
+	return true
 }
 
 func (m *Model) restSelected() {
@@ -572,8 +664,7 @@ func (m *Model) restSelected() {
 		m.status = err.Error()
 		return
 	}
-	m.reloadPreserving(item.Thought.ID)
-	m.status = "Returned to rest."
+	m.refreshAfterChange(item.Thought.ID, "Returned to rest.")
 }
 
 func (m *Model) evolveSelected() {
@@ -585,8 +676,7 @@ func (m *Model) evolveSelected() {
 		m.status = err.Error()
 		return
 	}
-	m.reloadPreserving(item.Thought.ID)
-	m.status = "Marked evolved."
+	m.refreshAfterChange(item.Thought.ID, "Marked evolved.")
 }
 
 func (m *Model) archiveSelected() {
@@ -598,18 +688,27 @@ func (m *Model) archiveSelected() {
 		m.status = err.Error()
 		return
 	}
-	m.reloadPreserving(item.Thought.ID)
-	m.status = "Remembered."
+	m.refreshAfterChange(item.Thought.ID, "Remembered.")
 }
 
-func (m *Model) reloadPreserving(id int64) {
+func (m *Model) refreshAfterChange(id int64, success string) bool {
+	ok := m.reloadPreserving(id)
+	if ok {
+		m.status = success
+	} else {
+		m.status = success + " Refresh failed: " + m.status
+	}
+	return ok
+}
+
+func (m *Model) reloadPreserving(id int64) bool {
 	if id == 0 {
 		id = m.selectedID()
 	}
 	snapshot, err := m.service.SnapshotBloom(m.filter.appFilter(), m.query)
 	if err != nil {
 		m.status = err.Error()
-		return
+		return false
 	}
 	m.snapshot = snapshot
 	if id != 0 {
@@ -618,11 +717,27 @@ func (m *Model) reloadPreserving(id int64) {
 				m.selected = i
 				m.detailOffset = 0
 				m.ensureQueueVisible()
-				return
+				return m.loadSelectedEvents()
 			}
 		}
 	}
 	m.ensureUsableSelection()
+	return m.loadSelectedEvents()
+}
+
+func (m *Model) loadSelectedEvents() bool {
+	m.detailEvents = nil
+	id := m.selectedID()
+	if id == 0 {
+		return true
+	}
+	events, err := m.service.ThoughtEvents(id)
+	if err != nil {
+		m.status = err.Error()
+		return false
+	}
+	m.detailEvents = events
+	return true
 }
 
 func (m *Model) ensureUsableSelection() {
@@ -656,8 +771,9 @@ func (m *Model) selectIndex(index int) {
 	}
 	if m.selected != index {
 		m.detailOffset = 0
+		m.selected = index
+		m.loadSelectedEvents()
 	}
-	m.selected = index
 	m.ensureQueueVisible()
 }
 
@@ -691,7 +807,7 @@ func (m *Model) ensureQueueVisible() {
 
 func (m *Model) scrollDetail(delta int) {
 	layout := m.layout()
-	innerWidth := maxInt(12, layout.detailWidth-paneStyle.GetHorizontalFrameSize())
+	innerWidth := max(12, layout.detailWidth-paneStyle.GetHorizontalFrameSize())
 	lines := m.detailLines(innerWidth)
 	visible := m.detailVisibleLines()
 	maxOffset := len(lines) - visible
@@ -729,8 +845,8 @@ func (m Model) maxOutputOffset() int {
 		width = layout.bodyWidth
 		height = layout.bodyHeight
 	}
-	innerWidth := maxInt(12, width-outputStyle.GetHorizontalFrameSize())
-	innerHeight := maxInt(3, height-outputStyle.GetVerticalFrameSize())
+	innerWidth := max(12, width-outputStyle.GetHorizontalFrameSize())
+	innerHeight := max(3, height-outputStyle.GetVerticalFrameSize())
 	lines := m.outputViewLines(innerWidth)
 	maxOffset := len(lines) - innerHeight
 	if maxOffset < 0 {
@@ -859,9 +975,8 @@ func (m *Model) applyFilterIndex(index int) {
 	m.selected = 0
 	m.queueOffset = 0
 	m.detailOffset = 0
-	m.reloadPreserving(0)
 	m.status = "Showing " + strings.ToLower(m.filter.label()) + "."
-	if len(m.snapshot.Thoughts) == 0 && m.query != "" {
+	if m.reloadPreserving(0) && len(m.snapshot.Thoughts) == 0 && m.query != "" {
 		m.status = "No matching thought found. Nothing is wrong."
 	}
 }
@@ -888,11 +1003,11 @@ func (m *Model) resizeInputs() {
 	m.addBox.SetWidth(inputWidth)
 	m.tendContent.SetWidth(inputWidth)
 	m.tendNote.SetWidth(inputWidth)
-	m.search.Width = minInt(maxInt(24, layout.contentWidth-16), 72)
-	m.command.Width = minInt(maxInt(24, layout.contentWidth-16), 72)
+	m.search.SetWidth(min(max(24, layout.contentWidth-16), 72))
+	m.command.SetWidth(min(max(24, layout.contentWidth-16), 72))
 
-	editorHeight := maxInt(6, minInt(12, layout.bodyHeight/2))
-	noteHeight := maxInt(4, minInt(7, layout.bodyHeight/4))
+	editorHeight := max(6, min(12, layout.bodyHeight/2))
+	noteHeight := max(4, min(7, layout.bodyHeight/4))
 	m.addBox.SetHeight(editorHeight)
 	m.tendContent.SetHeight(editorHeight)
 	m.tendNote.SetHeight(noteHeight)
@@ -916,13 +1031,6 @@ func (m Model) selectedID() int64 {
 		return 0
 	}
 	return item.Thought.ID
-}
-
-func (m Model) releaseTargetID() int64 {
-	if m.pendingReleaseID != 0 {
-		return m.pendingReleaseID
-	}
-	return m.selectedID()
 }
 
 func (f FilterKind) label() string {

@@ -6,27 +6,10 @@ import (
 	"os"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/divijg19/peony/internal/config"
-	"github.com/divijg19/peony/internal/core"
 )
-
-var (
-	runtimeConfig     config.Config
-	runtimeConfigErr  error
-	runtimeConfigOnce sync.Once
-)
-
-// loadRuntimeConfig loads config once and applies runtime overrides.
-func loadRuntimeConfig() (config.Config, error) {
-	runtimeConfigOnce.Do(func() {
-		runtimeConfig, runtimeConfigErr = config.Load()
-		core.SettleDuration = config.SettleDuration(runtimeConfig)
-	})
-	return runtimeConfig, runtimeConfigErr
-}
 
 // printConfig renders the current configuration to stdout.
 func printConfig(cfg config.Config) int {
@@ -41,7 +24,7 @@ func printConfig(cfg config.Config) int {
 	} else {
 		fmt.Printf("Editor: %s\n", cfg.Editor)
 	}
-	fmt.Printf("SettleDuration: %s\n", config.SettleDuration(cfg))
+	fmt.Printf("Settle duration: %s\n", config.SettleDuration(cfg))
 	return 0
 }
 
@@ -94,21 +77,21 @@ func configureSettleDuration(cfg config.Config, durationValue string) (config.Co
 	}
 
 	dur, err := time.ParseDuration(strings.TrimSpace(durationValue))
-	if err != nil {
+	if err != nil || dur <= 0 {
 		fmt.Fprintln(os.Stderr, "config: invalid settle duration")
 		return cfg, 2
 	}
 
 	cfg.SettleDuration = dur.String()
-	core.SettleDuration = dur
 	return cfg, 0
 }
 
 // cmdConfigure handles `peony config`.
 func cmdConfigure(args []string) int {
-	cfg, cfgErr := loadRuntimeConfig()
+	cfg, cfgErr := config.Load()
 	if cfgErr != nil {
 		fmt.Fprintf(os.Stderr, "config: %v\n", cfgErr)
+		return 1
 	}
 
 	if len(args) == 0 {
@@ -127,14 +110,19 @@ func cmdConfigure(args []string) int {
 		switch arg {
 		case "--editor", "editor":
 			setEditor = true
-		case "--settleDuration", "settleDuration":
+		case "--settle-duration", "settle-duration":
 			setSettle = true
 			if i+1 < len(args) && !strings.HasPrefix(args[i+1], "--") {
 				settleValue = args[i+1]
 				i++
 			}
 		default:
-			unrecognizedArg = arg
+			if after, ok := strings.CutPrefix(arg, "--settle-duration="); ok {
+				setSettle = true
+				settleValue = after
+			} else {
+				unrecognizedArg = arg
+			}
 		}
 	}
 
