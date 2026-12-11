@@ -1,32 +1,35 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO="${PEONY_INSTALL_REPO:-divijg19/peony}"
+REPO="${PEONY_INSTALL_REPO:-divijg19/Peony}"
 BASE_URL="${PEONY_INSTALL_BASE_URL:-https://github.com/${REPO}/releases/download}"
 LATEST_API_URL="${PEONY_INSTALL_LATEST_API_URL:-https://api.github.com/repos/${REPO}/releases/latest}"
-BIN_DIR="${HOME}/.local/bin"
+LATEST_PAGE_URL="${PEONY_INSTALL_LATEST_PAGE_URL:-https://github.com/${REPO}/releases/latest}"
+BIN_DIR="${PEONY_INSTALL_DIR:-${XDG_BIN_HOME:-}}"
 VERSION=""
-ENABLE_ALIAS=0
-TARGET_SHELL=""
+INSTALL_BLOOM=1
+TMP_DIR=""
 
 usage() {
   cat <<'EOF'
 Install Peony from a GitHub release.
 
 Usage:
-  ./install.sh [--version vX.Y.Z] [--bin-dir DIR] [--alias] [--shell bash|zsh]
+  ./install.sh [--version vX.Y.Z] [--bin-dir DIR] [--no-bloom]
+  bash -s -- [options] < install.sh
 
 Options:
   --version TAG              Install a specific release tag. Defaults to the latest release.
-  --bin-dir DIR              Install peony into DIR. Defaults to ~/.local/bin.
-  --alias                    Append an optional shell function so bloom runs peony tui.
-  --shell bash|zsh           Choose which shell rc file to update when aliasing is enabled.
+  --bin-dir DIR              Install peony into DIR; overrides PEONY_INSTALL_DIR,
+                             XDG_BIN_HOME, and the default ~/.local/bin.
+  --no-bloom                 Do not create the optional bloom launcher.
   -h, --help                 Show this help text.
 
 Release archives are expected to ship one executable binary:
   peony
 
-The installer verifies the downloaded archive against the release checksums.txt file.
+The installer requires and verifies the SHA-256 from the release's checksums.txt.
+By default it links bloom to peony in the installation directory.
 EOF
 }
 
@@ -52,6 +55,14 @@ detect_arch() {
   esac
 }
 
+valid_version() {
+  [[ "$1" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]
+}
+
+download() {
+  curl -fsSL --retry 3 --retry-delay 1 "$@"
+}
+
 resolve_version() {
   if [[ -n "${VERSION}" ]]; then
     echo "${VERSION}"
@@ -63,10 +74,19 @@ resolve_version() {
     return
   fi
 
-  local tag
-  tag="$(curl -fsSL "${LATEST_API_URL}" | sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1)"
-  if [[ -z "${tag}" ]]; then
-    echo "failed to resolve the latest Peony release tag" >&2
+  local response tag release_url
+  response="$(curl -fsSL "${LATEST_API_URL}" 2>/dev/null)" || response=""
+  tag="$(printf '%s\n' "${response}" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | sed -n '1p')"
+  if ! valid_version "${tag}"; then
+    # The web redirect does not use the unauthenticated GitHub API quota.
+    release_url="$(download -o /dev/null -w '%{url_effective}' "${LATEST_PAGE_URL}" 2>/dev/null)" || release_url=""
+    case "${release_url}" in
+      */releases/tag/*) tag="${release_url##*/releases/tag/}" ;;
+      *) tag="" ;;
+    esac
+  fi
+  if ! valid_version "${tag}"; then
+    echo "failed to resolve the latest Peony release tag; pass --version or check your network" >&2
     exit 1
   fi
   echo "${tag}"
@@ -110,87 +130,75 @@ verify_checksum() {
   local expected actual
 
   expected="$(awk -v asset="${asset_name}" '$2 == asset { print $1 }' "${checksums_path}")"
-  if [[ -z "${expected}" ]]; then
-    echo "checksums.txt did not contain ${asset_name}" >&2
+  if [[ ! "${expected}" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "checksums.txt did not contain a single valid SHA-256 for ${asset_name}" >&2
     exit 1
   fi
 
   if command -v sha256sum >/dev/null 2>&1; then
-    printf '%s  %s\n' "${expected}" "${archive_path}" | sha256sum -c - >/dev/null
-    return
+    actual="$(sha256sum < "${archive_path}")"
+  elif command -v shasum >/dev/null 2>&1; then
+    actual="$(shasum -a 256 < "${archive_path}")"
+  else
+    echo "cannot verify checksum: sha256sum or shasum is required" >&2
+    exit 1
   fi
 
-  if command -v shasum >/dev/null 2>&1; then
-    actual="$(shasum -a 256 "${archive_path}" | awk '{ print $1 }')"
-    if [[ "${actual}" != "${expected}" ]]; then
-      echo "checksum mismatch for ${asset_name}" >&2
-      exit 1
-    fi
-    return
+  if [[ "${actual%% *}" != "${expected}" ]]; then
+    echo "checksum mismatch for ${asset_name}" >&2
+    exit 1
   fi
-
-  echo "cannot verify checksum: sha256sum or shasum is required" >&2
-  exit 1
 }
 
-resolve_rc_file() {
-  local shell_name="$1"
-  if [[ -n "${PEONY_INSTALL_RC_FILE:-}" ]]; then
-    echo "${PEONY_INSTALL_RC_FILE}"
-    return
+install_bloom_launcher() {
+  local target="${BIN_DIR}/bloom"
+  if [[ -L "${target}" && "$(readlink "${target}")" == peony ]]; then
+    printf 'Bloom: %s\n' "${target}"
+  elif [[ -e "${target}" || -L "${target}" ]]; then
+    printf 'Bloom launcher skipped: %s already exists. Run: peony tui\n' "${target}" >&2
+  else
+    # Link within BIN_DIR so both names always run the same installed binary.
+    ln -s peony "${target}"
+    printf 'Bloom: %s\n' "${target}"
   fi
-
-  case "${shell_name}" in
-    zsh) echo "${HOME}/.zshrc" ;;
-    *) echo "${HOME}/.bashrc" ;;
-  esac
-}
-
-bloom_alias_block() {
-  cat <<'EOF'
-# >>> peony bloom alias >>>
-bloom() {
-  peony tui "$@"
-}
-# <<< peony bloom alias <<<
-EOF
-}
-
-append_bloom_alias_block() {
-  local rc_file="$1"
-  mkdir -p "$(dirname "${rc_file}")"
-  touch "${rc_file}"
-
-  if grep -Fq '# >>> peony bloom alias >>>' "${rc_file}"; then
-    return
-  fi
-
-  {
-    printf '\n'
-    bloom_alias_block
-    printf '\n'
-  } >> "${rc_file}"
 }
 
 install_binary() {
   local source_bin="$1"
-  local target_name="$2"
+  local version="$2"
+  local target="${BIN_DIR}/peony"
+  local staged reported
   mkdir -p "${BIN_DIR}"
-  if command -v install >/dev/null 2>&1; then
-    install -m 0755 "${source_bin}" "${BIN_DIR}/${target_name}"
-  else
-    cp "${source_bin}" "${BIN_DIR}/${target_name}"
-    chmod 0755 "${BIN_DIR}/${target_name}"
+  if [[ -d "${target}" ]]; then
+    echo "install destination is a directory: ${target}" >&2
+    return 1
   fi
+  staged="$(mktemp "${BIN_DIR}/.peony.XXXXXX")"
+  if ! cp "${source_bin}" "${staged}" || ! chmod 0755 "${staged}"; then
+    rm -f "${staged}"
+    return 1
+  fi
+  if ! reported="$("${staged}" version)" || [[ -z "${reported}" ]]; then
+    echo "could not run the verified Peony binary" >&2
+    rm -f "${staged}"
+    return 1
+  fi
+  if [[ "${reported}" != "peony ${version}" ]]; then
+    printf 'warning: release %s reports %s\n' "${version}" "${reported}" >&2
+  fi
+  if ! mv -f "${staged}" "${target}"; then
+    rm -f "${staged}"
+    return 1
+  fi
+  printf 'Installed: %s\nVersion: %s\n' "${target}" "${reported}"
 }
 
 path_hint() {
-  case ":${PATH}:" in
+  case ":${PATH:-}:" in
     *":${BIN_DIR}:"*) return 0 ;;
   esac
 
-  echo "Add ${BIN_DIR} to your PATH:"
-  echo "  export PATH=\"${BIN_DIR}:\$PATH\""
+  printf 'Add %s to your PATH to run Peony by name.\n' "${BIN_DIR}"
 }
 
 main() {
@@ -206,22 +214,9 @@ main() {
         BIN_DIR="$2"
         shift 2
         ;;
-      --alias)
-        ENABLE_ALIAS=1
+      --no-bloom)
+        INSTALL_BLOOM=0
         shift
-        ;;
-      --shell)
-        require_value "$1" "${2:-}"
-        TARGET_SHELL="$2"
-        case "${TARGET_SHELL}" in
-          bash|zsh) ;;
-          *)
-            echo "--shell must be bash or zsh" >&2
-            usage >&2
-            exit 1
-            ;;
-        esac
-        shift 2
         ;;
       -h|--help)
         usage
@@ -235,46 +230,61 @@ main() {
     esac
   done
 
-  local os_name arch version asset_name asset_url checksums_url tmp_dir archive_path checksums_path extract_dir rc_file
+  if [[ -z "${BIN_DIR}" ]]; then
+    if [[ -z "${HOME:-}" ]]; then
+      echo "HOME is not set; pass --bin-dir or set PEONY_INSTALL_DIR" >&2
+      exit 1
+    fi
+    BIN_DIR="${HOME}/.local/bin"
+  fi
+  if [[ "${BIN_DIR}" != /* ]]; then
+    BIN_DIR="${PWD}/${BIN_DIR}"
+  fi
+  if ! command -v curl >/dev/null 2>&1; then
+    echo "curl is required" >&2
+    exit 1
+  fi
+
+  local os_name arch version asset_name asset_url checksums_url archive_path checksums_path extract_dir
   os_name="$(detect_os)"
   arch="$(detect_arch)"
   version="$(resolve_version)"
+  if ! valid_version "${version}"; then
+    echo "invalid Peony release tag: ${version}" >&2
+    exit 1
+  fi
   asset_name="$(asset_name_for "${version}" "${os_name}" "${arch}")"
   asset_url="$(asset_url_for "${version}" "${os_name}" "${arch}")"
   checksums_url="$(checksums_url_for "${version}")"
-  tmp_dir="$(mktemp -d)"
-  archive_path="${tmp_dir}/${asset_name}"
-  checksums_path="${tmp_dir}/checksums.txt"
-  extract_dir="${tmp_dir}/extract"
-  trap 'rm -rf "${tmp_dir:-}"' EXIT
+  TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/peony-install.XXXXXX")"
+  archive_path="${TMP_DIR}/${asset_name}"
+  checksums_path="${TMP_DIR}/checksums.txt"
+  extract_dir="${TMP_DIR}/extract"
+  trap 'rm -rf "${TMP_DIR:-}"' EXIT
 
   echo "Installing Peony ${version} for ${os_name}/${arch}..."
-  curl -fsSL "${asset_url}" -o "${archive_path}"
-  curl -fsSL "${checksums_url}" -o "${checksums_path}"
+  download "${asset_url}" -o "${archive_path}"
+  download "${checksums_url}" -o "${checksums_path}"
   verify_checksum "${archive_path}" "${asset_name}" "${checksums_path}"
   mkdir -p "${extract_dir}"
-  tar -xzf "${archive_path}" -C "${extract_dir}"
+  tar -xzf "${archive_path}" -C "${extract_dir}" peony
 
-  if [[ ! -f "${extract_dir}/peony" ]]; then
+  if [[ ! -f "${extract_dir}/peony" || -L "${extract_dir}/peony" ]]; then
     echo "release archive did not contain a peony binary" >&2
     exit 1
   fi
-  install_binary "${extract_dir}/peony" "peony"
   echo "Verified: ${asset_name}"
-  echo "Installed: ${BIN_DIR}/peony"
+  install_binary "${extract_dir}/peony" "${version}"
 
-  if [[ "${ENABLE_ALIAS}" -eq 1 ]]; then
-    if [[ -z "${TARGET_SHELL}" ]]; then
-      TARGET_SHELL="bash"
-    fi
-    rc_file="$(resolve_rc_file "${TARGET_SHELL}")"
-    append_bloom_alias_block "${rc_file}"
-    echo "Added Bloom alias to ${rc_file}"
+  if [[ "${INSTALL_BLOOM}" -eq 1 ]]; then
+    install_bloom_launcher
   fi
 
   path_hint || true
+  printf '\nRun: peony tui\n'
 }
 
-if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+# Bash leaves BASH_SOURCE empty when the script is read from a curl pipe.
+if [[ "${BASH_SOURCE[0]:-$0}" == "$0" ]]; then
   main "$@"
 fi

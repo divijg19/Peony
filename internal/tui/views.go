@@ -5,7 +5,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/charmbracelet/lipgloss"
+	"charm.land/lipgloss/v2"
 
 	"github.com/divijg19/peony/internal/app"
 	"github.com/divijg19/peony/internal/core"
@@ -41,10 +41,10 @@ func (m Model) showingLine(width int) string {
 }
 
 func (m Model) queueView(width, height int) string {
-	innerWidth := maxInt(12, width-paneStyle.GetHorizontalFrameSize())
-	innerHeight := maxInt(3, height-paneStyle.GetVerticalFrameSize())
+	innerWidth := max(12, width-paneStyle.GetHorizontalFrameSize())
+	innerHeight := max(3, height-paneStyle.GetVerticalFrameSize())
 	lines := []string{m.queueTitle(innerWidth)}
-	rowsHeight := maxInt(1, innerHeight-len(lines))
+	rowsHeight := max(1, innerHeight-len(lines))
 	lines = append(lines, m.queueRows(innerWidth, rowsHeight)...)
 	return renderBox(paneStyle, width, height, strings.Join(fitLines(lines, innerHeight), "\n"))
 }
@@ -66,15 +66,15 @@ func (m Model) queueRows(width, height int) []string {
 		return fitLines(wrapText(m.emptyText(), width, subtleStyle), height)
 	}
 
-	visibleItems := maxInt(1, height/2)
+	visibleItems := max(1, height/2)
 	start := m.queueOffset
 	if start < 0 {
 		start = 0
 	}
 	if start >= len(m.snapshot.Thoughts) {
-		start = maxInt(0, len(m.snapshot.Thoughts)-1)
+		start = max(0, len(m.snapshot.Thoughts)-1)
 	}
-	end := minInt(len(m.snapshot.Thoughts), start+visibleItems)
+	end := min(len(m.snapshot.Thoughts), start+visibleItems)
 	rows := make([]string, 0, visibleItems*2+1)
 	if start > 0 {
 		rows = append(rows, subtleStyle.Render(fmt.Sprintf("%d above", start)))
@@ -91,7 +91,7 @@ func (m Model) queueRows(width, height int) []string {
 }
 
 func (m Model) queueRow(item app.BloomThought, width int, selected bool) []string {
-	preview := fmt.Sprintf("#%d  %s", item.Thought.ID, oneLine(item.Thought.Content, maxInt(8, width-6)))
+	preview := fmt.Sprintf("#%d  %s", item.Thought.ID, oneLine(item.Thought.Content, max(8, width-6)))
 	meta := fmt.Sprintf("%s  |  tended %dx", m.readinessLabel(item), item.Thought.TendCounter)
 	if selected {
 		return []string{
@@ -106,13 +106,13 @@ func (m Model) queueRow(item app.BloomThought, width int, selected bool) []strin
 }
 
 func (m Model) detailView(width, height int) string {
-	innerWidth := maxInt(12, width-paneStyle.GetHorizontalFrameSize())
-	innerHeight := maxInt(3, height-paneStyle.GetVerticalFrameSize())
+	innerWidth := max(12, width-paneStyle.GetHorizontalFrameSize())
+	innerHeight := max(3, height-paneStyle.GetVerticalFrameSize())
 	lines := m.detailLines(innerWidth)
 	if len(lines) == 0 {
 		lines = []string{"Select a thought to see its shape."}
 	}
-	offset := clampInt(m.detailOffset, 0, maxInt(0, len(lines)-innerHeight))
+	offset := clampInt(m.detailOffset, 0, max(0, len(lines)-innerHeight))
 	visible := fitLines(lines[offset:], innerHeight)
 	if offset > 0 && len(visible) > 0 {
 		visible[0] = subtleStyle.Render(fmt.Sprintf("%d above", offset))
@@ -150,16 +150,16 @@ func (m Model) detailLines(width int) []string {
 	if t.LastTendedAt != nil {
 		lines = append(lines, fmt.Sprintf("Tended   %s", t.LastTendedAt.UTC().Format("2006-01-02 15:04Z")))
 	}
-	if len(item.Events) > 0 {
+	if len(m.detailEvents) > 0 {
 		lines = append(lines, "", labelStyle.Render("History"))
-		for _, event := range item.Events {
+		for _, event := range m.detailEvents {
 			line := fmt.Sprintf("%s  %s", event.At.UTC().Format("2006-01-02"), event.Kind)
 			if event.NextState != nil {
 				line += fmt.Sprintf(" -> %s", *event.NextState)
 			}
 			lines = append(lines, line)
 			if event.Note != nil && strings.TrimSpace(*event.Note) != "" {
-				lines = append(lines, subtleStyle.Render("  "+oneLine(*event.Note, maxInt(8, width-2))))
+				lines = append(lines, subtleStyle.Render("  "+oneLine(*event.Note, max(8, width-2))))
 			}
 		}
 	}
@@ -193,14 +193,14 @@ func (m Model) tendView(layout frameLayout) string {
 
 func (m Model) helpView(layout frameLayout) string {
 	lines := keyHelpLines(m.mode)
-	return renderBox(sheetStyle, layout.bodyWidth, layout.bodyHeight, strings.Join(fitLines(lines, maxInt(3, layout.bodyHeight-sheetStyle.GetVerticalFrameSize())), "\n"))
+	return renderBox(sheetStyle, layout.bodyWidth, layout.bodyHeight, strings.Join(fitLines(lines, max(3, layout.bodyHeight-sheetStyle.GetVerticalFrameSize())), "\n"))
 }
 
 func (m Model) outputView(width, height int) string {
-	innerWidth := maxInt(12, width-outputStyle.GetHorizontalFrameSize())
-	innerHeight := maxInt(3, height-outputStyle.GetVerticalFrameSize())
+	innerWidth := max(12, width-outputStyle.GetHorizontalFrameSize())
+	innerHeight := max(3, height-outputStyle.GetVerticalFrameSize())
 	lines := m.outputViewLines(innerWidth)
-	offset := clampInt(m.output.ScrollOffset, 0, maxInt(0, len(lines)-innerHeight))
+	offset := clampInt(m.output.ScrollOffset, 0, max(0, len(lines)-innerHeight))
 	visible := fitLines(lines[offset:], innerHeight)
 	if offset > 0 && len(visible) > 0 {
 		visible[0] = subtleStyle.Render(fmt.Sprintf("%d above", offset))

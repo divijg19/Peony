@@ -12,9 +12,18 @@ const (
 	StateResting  State = "resting"
 	StateTended   State = "tended"
 	StateEvolved  State = "evolved"
-	StateReleased State = "released"
 	StateArchived State = "archived"
 )
+
+// ParseState returns the lifecycle state named by value.
+func ParseState(value string) (State, bool) {
+	switch state := State(value); state {
+	case StateCaptured, StateResting, StateTended, StateEvolved, StateArchived:
+		return state, true
+	default:
+		return "", false
+	}
+}
 
 // Thought represents the current snapshot of a cognitive unit.
 type Thought struct {

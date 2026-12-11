@@ -4,7 +4,9 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/charmbracelet/lipgloss"
+	"charm.land/lipgloss/v2"
+
+	"github.com/divijg19/peony/internal/core"
 )
 
 func (m Model) promptBarView(layout frameLayout) string {
@@ -53,11 +55,11 @@ func (m Model) idlePrompt(width int) string {
 			m.primaryActionChip(),
 	}
 	if status := strings.TrimSpace(m.status); status != "" {
-		lines = append(lines, oneLine(status, maxInt(12, width-4)))
+		lines = append(lines, oneLine(status, max(12, width-4)))
 	} else if m.hasOutput() {
 		lines = append(lines, m.outputPreview(width))
 	} else if m.query != "" {
-		lines = append(lines, "Search active: "+oneLine(m.query, maxInt(12, width-17)))
+		lines = append(lines, "Search active: "+oneLine(m.query, max(12, width-17)))
 	} else {
 		lines = append(lines, m.browsePrompt())
 	}
@@ -78,28 +80,28 @@ func (m Model) browsePrompt() string {
 }
 
 func (m Model) searchPrompt(width int) string {
-	inputWidth := maxInt(12, width-lipgloss.Width("Search  ")-4)
+	inputWidth := max(12, width-lipgloss.Width("Search  ")-4)
 	value := m.search.Value()
 	if strings.TrimSpace(value) == "" {
 		value = "search thoughts, states, notes, or ids"
 	}
 	lines := []string{promptLabelStyle.Render("Search") + "  " + oneLine(value+"_", inputWidth)}
 	if status := strings.TrimSpace(m.status); status != "" {
-		lines = append(lines, oneLine(status, maxInt(12, width-4)))
+		lines = append(lines, oneLine(status, max(12, width-4)))
 	}
 	lines = append(lines, m.showingLine(width))
 	return strings.Join(lines, "\n")
 }
 
 func (m Model) commandPrompt(width int) string {
-	inputWidth := maxInt(12, width-lipgloss.Width("Command  ")-4)
+	inputWidth := max(12, width-lipgloss.Width("Command  ")-4)
 	value := m.command.Value()
 	if strings.TrimSpace(value) == "" {
 		value = "type a Bloom command"
 	}
 	lines := []string{promptLabelStyle.Render("Command") + "  " + oneLine(value+"_", inputWidth)}
 	if status := strings.TrimSpace(m.status); status != "" {
-		lines = append(lines, oneLine(status, maxInt(12, width-4)))
+		lines = append(lines, oneLine(status, max(12, width-4)))
 	} else if m.hasOutput() {
 		lines = append(lines, m.outputPreview(width))
 	} else {
@@ -149,7 +151,7 @@ func (m Model) primaryActionChip() string {
 	if item.Ready {
 		return keyStyle.Render("t") + " " + keyDescStyle.Render("tend")
 	}
-	if item.Thought.CurrentState == "tended" {
+	if item.Thought.CurrentState == core.StateTended {
 		return keyStyle.Render("r/e") + " " + keyDescStyle.Render("resolve")
 	}
 	return keyStyle.Render("enter") + " " + keyDescStyle.Render("inspect")
@@ -171,23 +173,16 @@ func (m Model) outputPreview(width int) string {
 		preview = title
 	}
 	if m.outputPanelOpen() {
-		return oneLine(title+": "+preview+"  Ctrl+O focuses output.", maxInt(12, width-4))
+		return oneLine(title+": "+preview+"  Ctrl+O focuses output.", max(12, width-4))
 	}
-	return oneLine(title+": "+preview, maxInt(12, width-4))
+	return oneLine(title+": "+preview, max(12, width-4))
 }
 
 func (m Model) releasePrompt(width int) string {
-	line := "Release this thought permanently? This deletes the thought, history, and reindexes local IDs."
-	if m.pendingReleaseID != 0 {
-		if item, err := m.service.Thought(m.pendingReleaseID); err == nil {
-			preview := oneLine(item.Thought.Content, maxInt(10, width-96))
-			line = fmt.Sprintf("Release #%d permanently? %s This deletes the thought, history, and reindexes local IDs.", item.Thought.ID, preview)
-		}
-	} else if item, ok := m.selectedItem(); ok {
-		preview := oneLine(item.Thought.Content, maxInt(10, width-96))
-		line = fmt.Sprintf("Release #%d permanently? %s This deletes the thought, history, and reindexes local IDs.", item.Thought.ID, preview)
-	}
-	return line
+	const consequence = "This deletes the thought and its history."
+	question := fmt.Sprintf("Release #%d permanently?", m.pendingRelease.ID)
+	preview := oneLine(m.pendingRelease.Content, max(10, width-len(question)-len(consequence)-2))
+	return question + " " + preview + " " + consequence
 }
 
 func (m Model) keyLegend(hints []keyHint, width int) string {
@@ -235,12 +230,12 @@ func (m Model) outputNeedsPanel(width, promptHeight int) bool {
 	if !m.hasOutput() {
 		return false
 	}
-	panelWidth := minInt(34, maxInt(28, width*22/100))
+	panelWidth := min(34, max(28, width*22/100))
 	if width < contextOutputWidth {
 		panelWidth = width
 	}
-	innerWidth := maxInt(12, panelWidth-outputStyle.GetHorizontalFrameSize())
-	promptLines := maxInt(1, promptHeight-promptBarStyle.GetVerticalFrameSize())
+	innerWidth := max(12, panelWidth-outputStyle.GetHorizontalFrameSize())
+	promptLines := max(1, promptHeight-promptBarStyle.GetVerticalFrameSize())
 	lines := m.outputViewLines(innerWidth)
 	return len(lines) > promptLines+1
 }

@@ -1,163 +1,186 @@
 package storage
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
+	"github.com/divijg19/peony/internal/config"
 	"github.com/divijg19/peony/internal/core"
 )
 
 // Store provides SQLite-backed persistence for thoughts and events.
 type Store struct {
-	db *sql.DB
+	db             *sql.DB
+	settleDuration atomic.Int64
 }
 
-const appStateKeyLastTendReadyCount = "last_tend_ready_count"
+const (
+	appStateKeyLastTendReadyCount = "last_tend_ready_count"
+	// timestampLayout is fixed-width so TEXT timestamps sort chronologically.
+	timestampLayout = "2006-01-02T15:04:05.000000000Z"
+)
+
+// execer is the subset of *sql.DB and *sql.Tx used by store helpers.
+type execer interface {
+	Exec(query string, args ...any) (sql.Result, error)
+	Query(query string, args ...any) (*sql.Rows, error)
+	QueryRow(query string, args ...any) *sql.Row
+}
+
+func nowTimestamp() string {
+	return formatTimestamp(time.Now().UTC())
+}
+
+func formatTimestamp(t time.Time) string {
+	return t.UTC().Format(timestampLayout)
+}
+
+func parseTimestamp(value string) (time.Time, error) {
+	return time.Parse(timestampLayout, value)
+}
 
 // New returns a Store bound to an existing database handle.
 func New(db *sql.DB) (*Store, error) {
 	if db == nil {
 		return nil, fmt.Errorf("db is nil")
 	}
-	return &Store{db: db}, nil
+	store := &Store{db: db}
+	store.SetSettleDuration(config.DefaultSettleDuration)
+	return store, nil
 }
 
-// CreateThought inserts a new thought in captured state and returns its ID.
-func (s *Store) CreateThought(content string) (int64, error) {
+// SetSettleDuration sets the wait for future captures and rests.
+func (s *Store) SetSettleDuration(duration time.Duration) {
+	s.settleDuration.Store(int64(duration))
+}
+
+// CaptureThought inserts a thought and its initial event in one transaction.
+func (s *Store) CaptureThought(content string) (int64, error) {
 	if s == nil {
-		return -1, fmt.Errorf("create thought: store is nil")
+		return -1, fmt.Errorf("capture thought: store is nil")
 	}
 	if s.db == nil {
-		return -1, fmt.Errorf("create thought: db is nil")
+		return -1, fmt.Errorf("capture thought: db is nil")
 	}
-	if content == "" {
-		return -1, fmt.Errorf("create thought: content is empty")
-	}
-	nowTime := time.Now().UTC()
-	now := nowTime.Format(time.RFC3339Nano)
-	eligibilityAt := nowTime.Add(core.SettleDuration).Format(time.RFC3339Nano)
-	state := core.StateCaptured
-	sqlString := `INSERT INTO thoughts (content, current_state, tend_counter, created_at, updated_at, last_tended_at, eligibility_at, valence, energy)
-	             VALUES (?, ?, 0, ?, ?, NULL, ?, NULL, NULL)`
-	var err error
-	var result sql.Result
-	result, err = s.db.Exec(sqlString, content, string(state), now, now, eligibilityAt)
+
+	tx, err := s.db.Begin()
 	if err != nil {
-		return -1, fmt.Errorf("create thought: insert: %w", err)
+		return -1, fmt.Errorf("capture thought: begin tx: %w", err)
 	}
-	var id int64
-	id, err = result.LastInsertId()
+	defer func() {
+		_ = tx.Rollback()
+	}()
+
+	id, err := insertThought(tx, content, time.Duration(s.settleDuration.Load()))
 	if err != nil {
-		return -1, fmt.Errorf("create thought: last insert id: %w", err)
+		return -1, err
+	}
+
+	next := core.StateCaptured
+	if err := insertEvent(tx, id, "captured", nil, &next, nil); err != nil {
+		return -1, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return -1, fmt.Errorf("capture thought: commit: %w", err)
 	}
 	return id, nil
 }
 
-// AppendEvent appends an immutable event row for a thought.
-func (s *Store) AppendEvent(thoughtID int64, kind string, previousState, nextState *core.State, note *string) error {
-	if s == nil {
-		return fmt.Errorf("append event: store is nil")
+func insertThought(exec execer, content string, settleDuration time.Duration) (int64, error) {
+	content = strings.TrimSpace(content)
+	if content == "" {
+		return -1, fmt.Errorf("insert thought: content is empty")
 	}
-	if s.db == nil {
-		return fmt.Errorf("append event: db is nil")
+
+	nowTime := time.Now().UTC()
+	now := formatTimestamp(nowTime)
+	eligibilityAt := formatTimestamp(nowTime.Add(settleDuration))
+	state := core.StateCaptured
+	sqlString := `INSERT INTO thoughts (content, current_state, tend_counter, created_at, updated_at, last_tended_at, eligibility_at, valence, energy)
+	             VALUES (?, ?, 0, ?, ?, NULL, ?, NULL, NULL)`
+	result, err := exec.Exec(sqlString, content, string(state), now, now, eligibilityAt)
+	if err != nil {
+		return -1, fmt.Errorf("insert thought: insert: %w", err)
 	}
+	id, err := result.LastInsertId()
+	if err != nil {
+		return -1, fmt.Errorf("insert thought: last insert id: %w", err)
+	}
+	return id, nil
+}
+
+func insertEvent(exec execer, thoughtID int64, kind string, previousState, nextState *core.State, note *string) error {
 	if thoughtID <= 0 {
-		return fmt.Errorf("append event: invalid thought ID")
+		return fmt.Errorf("insert event: invalid thought ID")
 	}
 	if kind == "" {
-		return fmt.Errorf("append event: kind is empty")
+		return fmt.Errorf("insert event: kind is empty")
 	}
-	now := time.Now().UTC().Format(time.RFC3339Nano)
+	now := nowTimestamp()
 
 	var previousStateValue any
 	if previousState != nil {
 		previousStateValue = string(*previousState)
-	} else {
-		previousStateValue = nil
 	}
 
 	var nextStateValue any
 	if nextState != nil {
 		nextStateValue = string(*nextState)
-	} else {
-		nextStateValue = nil
 	}
 
 	var noteValue any
-	if note != nil {
+	if note != nil && strings.TrimSpace(*note) != "" {
 		noteValue = *note
-	} else {
-		noteValue = nil
 	}
 
 	sqlString := `INSERT INTO events (thought_id, kind, at, previous_state, next_state, note) VALUES (?, ?, ?, ?, ?, ?)`
-	var err error
-	_, err = s.db.Exec(sqlString, thoughtID, kind, now, previousStateValue, nextStateValue, noteValue)
-	if err != nil {
-		return fmt.Errorf("append event: insert: %w", err)
+	if _, err := exec.Exec(sqlString, thoughtID, kind, now, previousStateValue, nextStateValue, noteValue); err != nil {
+		return fmt.Errorf("insert event: insert: %w", err)
 	}
 	return nil
 }
 
-// GetThought returns the thought snapshot and its ordered event history.
-func (s *Store) GetThought(id int64) (core.Thought, []core.Event, error) {
-	if s == nil {
-		return core.Thought{}, nil, fmt.Errorf("get thought: store is nil")
-	}
-	if s.db == nil {
-		return core.Thought{}, nil, fmt.Errorf("get thought: db is nil")
-	}
-	if id <= 0 {
-		return core.Thought{}, nil, fmt.Errorf("get thought: invalid thought ID")
-	}
+const selectThought = `SELECT id, content, current_state, tend_counter, created_at, updated_at, last_tended_at, eligibility_at, valence, energy FROM thoughts`
 
-	sqlThought := `SELECT id, content, current_state, tend_counter, created_at, updated_at, last_tended_at, eligibility_at, valence, energy FROM thoughts WHERE id = ?`
-
+func scanThought(row interface{ Scan(...any) error }) (core.Thought, error) {
 	var thought core.Thought
 	var createdAtStr, updatedAtStr string
 	var lastTendedAtStr sql.NullString
 	var valence sql.NullInt64
 	var energy sql.NullInt64
-	var stateStr string
-	var tendCounter int
 	var eligibilityAtStr string
 
-	var err error
-	row := s.db.QueryRow(sqlThought, id)
-	err = row.Scan(&thought.ID, &thought.Content, &stateStr, &tendCounter, &createdAtStr, &updatedAtStr, &lastTendedAtStr, &eligibilityAtStr, &valence, &energy)
+	err := row.Scan(&thought.ID, &thought.Content, &thought.CurrentState, &thought.TendCounter, &createdAtStr, &updatedAtStr, &lastTendedAtStr, &eligibilityAtStr, &valence, &energy)
 	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return core.Thought{}, nil, fmt.Errorf("get thought: not found")
-		}
-		return core.Thought{}, nil, fmt.Errorf("get thought: scan: %w", err)
+		return core.Thought{}, err
 	}
 
-	thought.CurrentState = core.State(stateStr)
-	thought.TendCounter = tendCounter
-
-	thought.CreatedAt, err = time.Parse(time.RFC3339Nano, createdAtStr)
+	thought.CreatedAt, err = parseTimestamp(createdAtStr)
 	if err != nil {
-		return core.Thought{}, nil, fmt.Errorf("get thought: parse created_at: %w", err)
+		return core.Thought{}, fmt.Errorf("parse created_at: %w", err)
 	}
-	thought.UpdatedAt, err = time.Parse(time.RFC3339Nano, updatedAtStr)
+	thought.UpdatedAt, err = parseTimestamp(updatedAtStr)
 	if err != nil {
-		return core.Thought{}, nil, fmt.Errorf("get thought: parse updated_at: %w", err)
+		return core.Thought{}, fmt.Errorf("parse updated_at: %w", err)
 	}
 
-	thought.EligibilityAt, err = time.Parse(time.RFC3339Nano, eligibilityAtStr)
+	thought.EligibilityAt, err = parseTimestamp(eligibilityAtStr)
 	if err != nil {
-		return core.Thought{}, nil, fmt.Errorf("get thought: parse eligibility_at: %w", err)
+		return core.Thought{}, fmt.Errorf("parse eligibility_at: %w", err)
 	}
 
 	if lastTendedAtStr.Valid {
 		var t time.Time
-		t, err = time.Parse(time.RFC3339Nano, lastTendedAtStr.String)
+		t, err = parseTimestamp(lastTendedAtStr.String)
 		if err != nil {
-			return core.Thought{}, nil, fmt.Errorf("get thought: parse last_tended_at: %w", err)
+			return core.Thought{}, fmt.Errorf("parse last_tended_at: %w", err)
 		}
 		thought.LastTendedAt = &t
 	}
@@ -171,12 +194,46 @@ func (s *Store) GetThought(id int64) (core.Thought, []core.Event, error) {
 		e := int(energy.Int64)
 		thought.Energy = &e
 	}
+	return thought, nil
+}
 
-	sqlEvents := `SELECT id, thought_id, kind, at, previous_state, next_state, note FROM events WHERE thought_id = ? ORDER BY at ASC, id ASC`
-	var rows *sql.Rows
-	rows, err = s.db.Query(sqlEvents, id)
+// GetThought returns the thought snapshot and its ordered event history.
+func (s *Store) GetThought(id int64) (core.Thought, []core.Event, error) {
+	if s == nil || s.db == nil {
+		return core.Thought{}, nil, fmt.Errorf("get thought: missing store")
+	}
+	if id <= 0 {
+		return core.Thought{}, nil, fmt.Errorf("get thought: invalid thought ID")
+	}
+	tx, err := s.db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
 	if err != nil {
-		return core.Thought{}, nil, fmt.Errorf("get thought: query events: %w", err)
+		return core.Thought{}, nil, fmt.Errorf("read thought snapshot: %w", err)
+	}
+	defer tx.Rollback()
+	thought, err := scanThought(tx.QueryRow(selectThought+` WHERE id = ?`, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return core.Thought{}, nil, fmt.Errorf("get thought: not found")
+	}
+	if err != nil {
+		return core.Thought{}, nil, fmt.Errorf("get thought: %w", err)
+	}
+	events, err := thoughtEvents(tx, id)
+	if err != nil {
+		return core.Thought{}, nil, err
+	}
+	return thought, events, nil
+}
+
+// ThoughtEvents returns the history for a thought in chronological order.
+func (s *Store) ThoughtEvents(id int64) ([]core.Event, error) {
+	return thoughtEvents(s.db, id)
+}
+
+func thoughtEvents(db execer, id int64) ([]core.Event, error) {
+	sqlEvents := `SELECT id, thought_id, kind, at, previous_state, next_state, note FROM events WHERE thought_id = ? ORDER BY at ASC, id ASC`
+	rows, err := db.Query(sqlEvents, id)
+	if err != nil {
+		return nil, fmt.Errorf("query thought events: %w", err)
 	}
 	defer rows.Close()
 
@@ -190,12 +247,12 @@ func (s *Store) GetThought(id int64) (core.Thought, []core.Event, error) {
 
 		err = rows.Scan(&event.ID, &event.ThoughtID, &event.Kind, &atStr, &previousStateStr, &nextStateStr, &noteStr)
 		if err != nil {
-			return core.Thought{}, nil, fmt.Errorf("get thought: scan event: %w", err)
+			return nil, fmt.Errorf("scan thought event: %w", err)
 		}
 
-		event.At, err = time.Parse(time.RFC3339Nano, atStr)
+		event.At, err = parseTimestamp(atStr)
 		if err != nil {
-			return core.Thought{}, nil, fmt.Errorf("get thought: parse event at: %w", err)
+			return nil, fmt.Errorf("parse thought event timestamp: %w", err)
 		}
 		if previousStateStr.Valid {
 			ps := core.State(previousStateStr.String)
@@ -216,452 +273,143 @@ func (s *Store) GetThought(id int64) (core.Thought, []core.Event, error) {
 
 	err = rows.Err()
 	if err != nil {
-		return core.Thought{}, nil, fmt.Errorf("get thought: events rows: %w", err)
+		return nil, fmt.Errorf("read thought events: %w", err)
 	}
 
-	return thought, events, nil
+	return events, nil
 }
 
-// GetTendThought returns a thought and its events only if it is currently eligible for tending.
-func (s *Store) GetTendThought(id int64) (core.Thought, []core.Event, error) {
-	if s == nil {
-		return core.Thought{}, nil, fmt.Errorf("get thought: store is nil")
-	}
-	if s.db == nil {
-		return core.Thought{}, nil, fmt.Errorf("get thought: db is nil")
+// GetTendThought returns a thought only if it is currently eligible for tending.
+func (s *Store) GetTendThought(id int64) (core.Thought, error) {
+	if s == nil || s.db == nil {
+		return core.Thought{}, fmt.Errorf("get thought: missing store")
 	}
 	if id <= 0 {
-		return core.Thought{}, nil, fmt.Errorf("get thought: invalid thought ID")
+		return core.Thought{}, fmt.Errorf("get thought: invalid thought ID")
 	}
 
-	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
-
-	sqlThought := `SELECT id, content, current_state, tend_counter, created_at, updated_at, last_tended_at, eligibility_at, valence, energy
-	               FROM thoughts
-				   WHERE id = ? AND current_state IN (?, ?) AND eligibility_at <= ?
-				  `
-
-	var thought core.Thought
-	var createdAtStr, updatedAtStr string
-	var lastTendedAtStr sql.NullString
-	var valence sql.NullInt64
-	var energy sql.NullInt64
-	var stateStr string
-	var tendCounter int
-	var eligibilityAtStr string
-
-	var err error
-	row := s.db.QueryRow(sqlThought, id, string(core.StateCaptured), string(core.StateResting), nowStr)
-	err = row.Scan(&thought.ID, &thought.Content, &stateStr, &tendCounter, &createdAtStr, &updatedAtStr, &lastTendedAtStr, &eligibilityAtStr, &valence, &energy)
+	thought, err := scanThought(s.db.QueryRow(
+		selectThought+` WHERE id = ? AND current_state IN (?, ?) AND eligibility_at <= ?`,
+		id, core.StateCaptured, core.StateResting, nowTimestamp(),
+	))
+	if errors.Is(err, sql.ErrNoRows) {
+		return core.Thought{}, fmt.Errorf("thought #%d does not exist or is not ready to tend", id)
+	}
 	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return core.Thought{}, nil, fmt.Errorf("get thought: not found")
-		}
-		return core.Thought{}, nil, fmt.Errorf("get thought: scan: %w", err)
+		return core.Thought{}, fmt.Errorf("get tend thought: %w", err)
 	}
-
-	thought.CurrentState = core.State(stateStr)
-	thought.TendCounter = tendCounter
-
-	thought.CreatedAt, err = time.Parse(time.RFC3339Nano, createdAtStr)
-	if err != nil {
-		return core.Thought{}, nil, fmt.Errorf("get thought: parse created_at: %w", err)
-	}
-
-	thought.UpdatedAt, err = time.Parse(time.RFC3339Nano, updatedAtStr)
-	if err != nil {
-		return core.Thought{}, nil, fmt.Errorf("get thought: parse updated_at: %w", err)
-	}
-
-	thought.EligibilityAt, err = time.Parse(time.RFC3339Nano, eligibilityAtStr)
-	if err != nil {
-		return core.Thought{}, nil, fmt.Errorf("get thought: parse eligibility_at: %w", err)
-	}
-
-	if lastTendedAtStr.Valid {
-		var t time.Time
-		t, err = time.Parse(time.RFC3339Nano, lastTendedAtStr.String)
-		if err != nil {
-			return core.Thought{}, nil, fmt.Errorf("get thought: parse last_tended_at: %w", err)
-		}
-		thought.LastTendedAt = &t
-	}
-
-	if valence.Valid {
-		v := int(valence.Int64)
-		thought.Valence = &v
-	}
-
-	if energy.Valid {
-		e := int(energy.Int64)
-		thought.Energy = &e
-	}
-
-	sqlEvents := `SELECT id, thought_id, kind, at, previous_state, next_state, note
-	              FROM events
-	              WHERE thought_id = ?
-	              ORDER BY at ASC, id ASC
-				 `
-
-	rows, err := s.db.Query(sqlEvents, id)
-	if err != nil {
-		return core.Thought{}, nil, fmt.Errorf("get thought: query events: %w", err)
-	}
-	defer rows.Close()
-
-	events := make([]core.Event, 0)
-	for rows.Next() {
-		var event core.Event
-		var atStr string
-		var previousStateStr sql.NullString
-		var nextStateStr sql.NullString
-		var noteStr sql.NullString
-
-		err = rows.Scan(&event.ID, &event.ThoughtID, &event.Kind, &atStr, &previousStateStr, &nextStateStr, &noteStr)
-		if err != nil {
-			return core.Thought{}, nil, fmt.Errorf("get thought: scan event: %w", err)
-		}
-
-		event.At, err = time.Parse(time.RFC3339Nano, atStr)
-		if err != nil {
-			return core.Thought{}, nil, fmt.Errorf("get thought: parse event at: %w", err)
-		}
-
-		if previousStateStr.Valid {
-			ps := core.State(previousStateStr.String)
-			event.PreviousState = &ps
-		}
-
-		if nextStateStr.Valid {
-			ns := core.State(nextStateStr.String)
-			event.NextState = &ns
-		}
-
-		if noteStr.Valid {
-			n := noteStr.String
-			event.Note = &n
-		}
-
-		events = append(events, event)
-	}
-
-	if err = rows.Err(); err != nil {
-		return core.Thought{}, nil, fmt.Errorf("get thought: events rows: %w", err)
-	}
-
-	return thought, events, nil
+	return thought, nil
 }
 
 // ListThoughtsByPagination returns a page of thoughts ordered by updated time and ID.
 func (s *Store) ListThoughtsByPagination(limit, offset int) ([]core.Thought, error) {
-	if s == nil {
-		return nil, fmt.Errorf("list thoughts: store is nil")
+	return s.listThoughtPage(limit, offset, ` ORDER BY updated_at ASC, id ASC`)
+}
+
+// ListSnapshotThoughts reads full thought snapshots without their event histories.
+func (s *Store) ListSnapshotThoughts(includeArchived bool) ([]core.Thought, error) {
+	return s.queryThoughts(` WHERE ? OR current_state <> ?`, includeArchived, core.StateArchived)
+}
+
+func (s *Store) queryThoughts(clause string, args ...any) ([]core.Thought, error) {
+	if s == nil || s.db == nil {
+		return nil, fmt.Errorf("list thoughts: missing store")
 	}
-	if s.db == nil {
-		return nil, fmt.Errorf("list thoughts: db is nil")
+	rows, err := s.db.Query(selectThought+clause, args...)
+	if err != nil {
+		return nil, fmt.Errorf("query thoughts: %w", err)
 	}
+	defer rows.Close()
+
+	var thoughts []core.Thought
+	for rows.Next() {
+		thought, err := scanThought(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan thought: %w", err)
+		}
+		thoughts = append(thoughts, thought)
+	}
+	return thoughts, rows.Err()
+}
+
+func (s *Store) listThoughtPage(limit, offset int, clause string, args ...any) ([]core.Thought, error) {
 	if limit <= 0 {
 		return nil, fmt.Errorf("list thoughts: limit must be > 0")
 	}
 	if offset < 0 {
 		return nil, fmt.Errorf("list thoughts: offset must be >= 0")
 	}
-
-	sqlList := `SELECT id, content, current_state, tend_counter, updated_at
-                FROM thoughts
-                ORDER BY updated_at ASC, id ASC
-                LIMIT ? OFFSET ?`
-
-	rows, err := s.db.Query(sqlList, limit, offset)
-	if err != nil {
-		return nil, fmt.Errorf("list thoughts: query: %w", err)
-	}
-	defer rows.Close()
-
-	thoughts := make([]core.Thought, 0, limit)
-	for rows.Next() {
-		var thought core.Thought
-		var stateStr string
-		var updatedAtStr string
-
-		if err := rows.Scan(&thought.ID, &thought.Content, &stateStr, &thought.TendCounter, &updatedAtStr); err != nil {
-			return nil, fmt.Errorf("list thoughts: scan: %w", err)
-		}
-
-		thought.CurrentState = core.State(stateStr)
-
-		thought.UpdatedAt, err = time.Parse(time.RFC3339Nano, updatedAtStr)
-		if err != nil {
-			return nil, fmt.Errorf("list thoughts: parse updated_at: %w", err)
-		}
-
-		thoughts = append(thoughts, thought)
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("list thoughts: rows: %w", err)
-	}
-
-	return thoughts, nil
+	return s.queryThoughts(clause+` LIMIT ? OFFSET ?`, append(args, limit, offset)...)
 }
 
-// ListBloomThoughtsByPagination returns thoughts visible to the Bloom TUI.
-func (s *Store) ListBloomThoughtsByPagination(limit, offset int) ([]core.Thought, error) {
-	if s == nil {
-		return nil, fmt.Errorf("list bloom thoughts: store is nil")
-	}
-	if s.db == nil {
-		return nil, fmt.Errorf("list bloom thoughts: db is nil")
-	}
-	if limit <= 0 {
-		return nil, fmt.Errorf("list bloom thoughts: limit must be > 0")
-	}
-	if offset < 0 {
-		return nil, fmt.Errorf("list bloom thoughts: offset must be >= 0")
-	}
-
-	sqlList := `SELECT id, content, current_state, tend_counter, updated_at
-                FROM thoughts
-                WHERE current_state NOT IN (?, ?)
-                ORDER BY updated_at ASC, id ASC
-                LIMIT ? OFFSET ?`
-
-	rows, err := s.db.Query(sqlList, core.StateArchived, core.StateReleased, limit, offset)
+// SearchEventThoughtIDs finds thought IDs with a matching event kind or note.
+func (s *Store) SearchEventThoughtIDs(query string, includeArchived bool) (map[int64]bool, error) {
+	rows, err := s.db.Query(
+		`SELECT thought_id, kind, note FROM events JOIN thoughts ON thoughts.id = events.thought_id
+		 WHERE ? OR current_state <> ?`,
+		includeArchived, core.StateArchived,
+	)
 	if err != nil {
-		return nil, fmt.Errorf("list bloom thoughts: query: %w", err)
+		return nil, fmt.Errorf("query events for search: %w", err)
 	}
 	defer rows.Close()
-
-	thoughts := make([]core.Thought, 0, limit)
+	matches := make(map[int64]bool)
 	for rows.Next() {
-		var thought core.Thought
-		var stateStr string
-		var updatedAtStr string
-
-		if err := rows.Scan(&thought.ID, &thought.Content, &stateStr, &thought.TendCounter, &updatedAtStr); err != nil {
-			return nil, fmt.Errorf("list bloom thoughts: scan: %w", err)
+		var id int64
+		var kind string
+		var note sql.NullString
+		if err := rows.Scan(&id, &kind, &note); err != nil {
+			return nil, fmt.Errorf("scan search event: %w", err)
 		}
-
-		thought.CurrentState = core.State(stateStr)
-
-		thought.UpdatedAt, err = time.Parse(time.RFC3339Nano, updatedAtStr)
-		if err != nil {
-			return nil, fmt.Errorf("list bloom thoughts: parse updated_at: %w", err)
+		if strings.Contains(strings.ToLower(kind), query) || (note.Valid && strings.Contains(strings.ToLower(note.String), query)) {
+			matches[id] = true
 		}
-
-		thoughts = append(thoughts, thought)
 	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("list bloom thoughts: rows: %w", err)
-	}
-
-	return thoughts, nil
+	return matches, rows.Err()
 }
 
 // ListTendThoughtsByPagination returns a page of thoughts eligible for tending ordered by eligibility time and ID.
 func (s *Store) ListTendThoughtsByPagination(limit, offset int) ([]core.Thought, error) {
-	if s == nil {
-		return nil, fmt.Errorf("list tend thoughts: store is nil")
-	}
-	if s.db == nil {
-		return nil, fmt.Errorf("list tend thoughts: db is nil")
-	}
-	if limit <= 0 {
-		return nil, fmt.Errorf("list tend thoughts: limit must be > 0")
-	}
-	if offset < 0 {
-		return nil, fmt.Errorf("list tend thoughts: offset must be >= 0")
-	}
-
-	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
-
-	sqlList := `SELECT id, content, current_state, tend_counter, created_at, updated_at, last_tended_at, eligibility_at, valence, energy
-	            FROM thoughts
-	            WHERE current_state IN (?, ?)
-	              AND eligibility_at <= ?
-	            ORDER BY eligibility_at ASC, id ASC
-	            LIMIT ? OFFSET ?`
-
-	rows, err := s.db.Query(sqlList, string(core.StateCaptured), string(core.StateResting), nowStr, limit, offset)
-	if err != nil {
-		return nil, fmt.Errorf("list tend thoughts: query: %w", err)
-	}
-	defer rows.Close()
-
-	thoughts := make([]core.Thought, 0, limit)
-	for rows.Next() {
-		var thought core.Thought
-
-		var stateStr string
-		var tendCounter int
-		var createdAtStr, updatedAtStr string
-		var lastTendedAtStr sql.NullString
-		var eligibilityAtStr string
-		var valence sql.NullInt64
-		var energy sql.NullInt64
-
-		err = rows.Scan(&thought.ID, &thought.Content, &stateStr, &tendCounter, &createdAtStr, &updatedAtStr, &lastTendedAtStr, &eligibilityAtStr, &valence, &energy)
-		if err != nil {
-			return nil, fmt.Errorf("list tend thoughts: scan: %w", err)
-		}
-
-		thought.CurrentState = core.State(stateStr)
-		thought.TendCounter = tendCounter
-
-		var err error
-		thought.CreatedAt, err = time.Parse(time.RFC3339Nano, createdAtStr)
-		if err != nil {
-			return nil, fmt.Errorf("list tend thoughts: parse created_at: %w", err)
-		}
-
-		thought.UpdatedAt, err = time.Parse(time.RFC3339Nano, updatedAtStr)
-		if err != nil {
-			return nil, fmt.Errorf("list tend thoughts: parse updated_at: %w", err)
-		}
-
-		thought.EligibilityAt, err = time.Parse(time.RFC3339Nano, eligibilityAtStr)
-		if err != nil {
-			return nil, fmt.Errorf("list tend thoughts: parse eligibility_at: %w", err)
-		}
-
-		if lastTendedAtStr.Valid {
-			t, err := time.Parse(time.RFC3339Nano, lastTendedAtStr.String)
-			if err != nil {
-				return nil, fmt.Errorf("list tend thoughts: parse last_tended_at: %w", err)
-			}
-			thought.LastTendedAt = &t
-		}
-
-		if valence.Valid {
-			v := int(valence.Int64)
-			thought.Valence = &v
-		}
-		if energy.Valid {
-			e := int(energy.Int64)
-			thought.Energy = &e
-		}
-
-		thoughts = append(thoughts, thought)
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("list tend thoughts: rows: %w", err)
-	}
-
-	return thoughts, nil
+	return s.listThoughtPage(limit, offset,
+		` WHERE current_state IN (?, ?) AND eligibility_at <= ? ORDER BY eligibility_at ASC, id ASC`,
+		core.StateCaptured, core.StateResting, nowTimestamp(),
+	)
 }
 
-func (s *Store) FilterViewByPagination(limit, offset int, filter string) ([]core.Thought, error) {
-	if s == nil {
-		return nil, fmt.Errorf("list view thoughts: store is nil")
-	}
-	if s.db == nil {
-		return nil, fmt.Errorf("list view thoughts: db is nil")
-	}
-	if limit <= 0 {
-		return nil, fmt.Errorf("list view thoughts: limit must be > 0")
-	}
-	if offset < 0 {
-		return nil, fmt.Errorf("list view thoughts: offset must be >= 0")
-	}
-
-	sqlList := `SELECT id, content, current_state, tend_counter, created_at, updated_at, last_tended_at, eligibility_at, valence, energy
-	            FROM thoughts
-	            WHERE current_state IN (?)
-	            ORDER BY id ASC
-	            LIMIT ? OFFSET ?`
-
-	rows, err := s.db.Query(sqlList, filter, limit, offset)
-	if err != nil {
-		return nil, fmt.Errorf("list view thoughts: query: %w", err)
-	}
-	defer rows.Close()
-
-	thoughts := make([]core.Thought, 0, limit)
-	for rows.Next() {
-		var thought core.Thought
-
-		var stateStr string
-		var tendCounter int
-		var createdAtStr, updatedAtStr string
-		var lastTendedAtStr sql.NullString
-		var eligibilityAtStr string
-		var valence sql.NullInt64
-		var energy sql.NullInt64
-
-		err = rows.Scan(&thought.ID, &thought.Content, &stateStr, &tendCounter, &createdAtStr, &updatedAtStr, &lastTendedAtStr, &eligibilityAtStr, &valence, &energy)
-		if err != nil {
-			return nil, fmt.Errorf("list view thoughts: scan: %w", err)
-		}
-
-		thought.CurrentState = core.State(stateStr)
-		thought.TendCounter = tendCounter
-
-		var err error
-		thought.CreatedAt, err = time.Parse(time.RFC3339Nano, createdAtStr)
-		if err != nil {
-			return nil, fmt.Errorf("list view thoughts: parse created_at: %w", err)
-		}
-
-		thought.UpdatedAt, err = time.Parse(time.RFC3339Nano, updatedAtStr)
-		if err != nil {
-			return nil, fmt.Errorf("list view thoughts: parse updated_at: %w", err)
-		}
-
-		thought.EligibilityAt, err = time.Parse(time.RFC3339Nano, eligibilityAtStr)
-		if err != nil {
-			return nil, fmt.Errorf("list view thoughts: parse eligibility_at: %w", err)
-		}
-
-		if lastTendedAtStr.Valid {
-			t, err := time.Parse(time.RFC3339Nano, lastTendedAtStr.String)
-			if err != nil {
-				return nil, fmt.Errorf("list view thoughts: parse last_tended_at: %w", err)
-			}
-			thought.LastTendedAt = &t
-		}
-
-		if valence.Valid {
-			v := int(valence.Int64)
-			thought.Valence = &v
-		}
-		if energy.Valid {
-			e := int(energy.Int64)
-			thought.Energy = &e
-		}
-
-		thoughts = append(thoughts, thought)
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("list view thoughts: rows: %w", err)
-	}
-
-	return thoughts, nil
+func (s *Store) FilterViewByPagination(limit, offset int, state core.State) ([]core.Thought, error) {
+	return s.listThoughtPage(limit, offset, ` WHERE current_state = ? ORDER BY id ASC`, state)
 }
 
-// UpdateThoughtContent updates a thought's content and refreshed updated_at.
-func (s *Store) UpdateThoughtContent(id int64, content string) error {
+// UpdateThoughtContent saves a draft edit while the thought is eligible to tend.
+func (s *Store) UpdateThoughtContent(expected core.Thought, content string) error {
 	if s == nil {
 		return fmt.Errorf("update thought content: store is nil")
 	}
 	if s.db == nil {
 		return fmt.Errorf("update thought content: db is nil")
 	}
-	if id <= 0 {
+	if expected.ID <= 0 {
 		return fmt.Errorf("update thought content: invalid thought ID")
 	}
-	if strings.TrimSpace(content) == "" {
+	content = strings.TrimSpace(content)
+	if content == "" {
 		return fmt.Errorf("update thought content: content is empty")
 	}
 
-	now := time.Now().UTC().Format(time.RFC3339Nano)
+	now := nowTimestamp()
 	result, err := s.db.Exec(
-		`UPDATE thoughts SET content = ?, updated_at = ? WHERE id = ?`,
+		`UPDATE thoughts SET content = ?, updated_at = ?
+		 WHERE id = ? AND current_state IN (?, ?) AND eligibility_at <= ?
+		   AND current_state = ? AND updated_at = ? AND content = ?`,
 		content,
 		now,
-		id,
+		expected.ID,
+		core.StateCaptured,
+		core.StateResting,
+		now,
+		expected.CurrentState,
+		formatTimestamp(expected.UpdatedAt),
+		expected.Content,
 	)
 	if err != nil {
 		return fmt.Errorf("update thought content: update: %w", err)
@@ -672,88 +420,72 @@ func (s *Store) UpdateThoughtContent(id int64, content string) error {
 		return fmt.Errorf("update thought content: rows affected: %w", err)
 	}
 	if rows == 0 {
-		return fmt.Errorf("update thought content: no rows updated (id=%d)", id)
+		return fmt.Errorf("update thought content: thought #%d changed or is no longer eligible to tend", expected.ID)
 	}
 
 	return nil
 }
 
-// MarkThoughtTended transitions a thought to tended, increments tend_counter, and appends a state-change event.
-func (s *Store) MarkThoughtTended(id int64, note *string) error {
+// TendThought updates an eligible thought, marks it tended, and records its event.
+func (s *Store) TendThought(expected core.Thought, content string, note *string) error {
 	if s == nil {
-		return fmt.Errorf("mark thought tended: store is nil")
+		return fmt.Errorf("tend thought: store is nil")
 	}
 	if s.db == nil {
-		return fmt.Errorf("mark thought tended: db is nil")
+		return fmt.Errorf("tend thought: db is nil")
 	}
+	id := expected.ID
 	if id <= 0 {
-		return fmt.Errorf("mark thought tended: invalid thought ID")
+		return fmt.Errorf("tend thought: invalid thought ID")
+	}
+	content = strings.TrimSpace(content)
+	if content == "" {
+		return fmt.Errorf("tend thought: content is empty")
 	}
 
 	tx, err := s.db.Begin()
 	if err != nil {
-		return fmt.Errorf("mark thought tended: begin tx: %w", err)
+		return fmt.Errorf("tend thought: begin tx: %w", err)
 	}
-	defer func() {
-		_ = tx.Rollback()
-	}()
+	defer tx.Rollback()
 
-	var prevStateStr string
-	row := tx.QueryRow(`SELECT current_state FROM thoughts WHERE id = ?`, id)
-	if err := row.Scan(&prevStateStr); err != nil {
+	var prev core.State
+	var eligibilityAt, updatedAt, previousContent string
+	row := tx.QueryRow(`SELECT current_state, eligibility_at, updated_at, content FROM thoughts WHERE id = ?`, id)
+	if err := row.Scan(&prev, &eligibilityAt, &updatedAt, &previousContent); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return fmt.Errorf("mark thought tended: not found")
+			return fmt.Errorf("tend thought: not found")
 		}
-		return fmt.Errorf("mark thought tended: read current_state: %w", err)
+		return fmt.Errorf("tend thought: read eligibility: %w", err)
 	}
 
-	prev := core.State(prevStateStr)
-	if prev == core.StateEvolved || prev == core.StateReleased || prev == core.StateArchived {
-		return fmt.Errorf("mark thought tended: thought is in terminal state (%s)", prev)
+	now := nowTimestamp()
+	if (prev != core.StateCaptured && prev != core.StateResting) || eligibilityAt > now {
+		return fmt.Errorf("tend thought: thought #%d is no longer eligible to tend (%s)", id, prev)
+	}
+	if prev != expected.CurrentState || updatedAt != formatTimestamp(expected.UpdatedAt) || previousContent != expected.Content {
+		return fmt.Errorf("tend thought: thought #%d changed while you were editing", id)
 	}
 
-	now := time.Now().UTC().Format(time.RFC3339Nano)
 	next := core.StateTended
-
-	_, err = tx.Exec(
+	if _, err := tx.Exec(
 		`UPDATE thoughts
-		 SET current_state = ?,
+		 SET content = ?,
+		     current_state = ?,
 		     tend_counter = tend_counter + 1,
 		     last_tended_at = ?,
 		     updated_at = ?
 		 WHERE id = ?`,
-		string(next),
-		now,
-		now,
-		id,
-	)
-	if err != nil {
-		return fmt.Errorf("mark thought tended: update thoughts: %w", err)
+		content, next, now, now, id,
+	); err != nil {
+		return fmt.Errorf("tend thought: update thought: %w", err)
 	}
 
-	var noteValue any
-	if note != nil && strings.TrimSpace(*note) != "" {
-		noteValue = *note
-	} else {
-		noteValue = nil
+	if err := insertEvent(tx, id, "state_change", &prev, &next, note); err != nil {
+		return err
 	}
-
-	_, err = tx.Exec(
-		`INSERT INTO events (thought_id, kind, at, previous_state, next_state, note)
-		 VALUES (?, ?, ?, ?, ?, ?)`,
-		id,
-		"state_change",
-		now,
-		string(prev),
-		string(next),
-		noteValue,
-	)
-	if err != nil {
-		return fmt.Errorf("mark thought tended: insert event: %w", err)
-	}
-
 	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("mark thought tended: commit: %w", err)
+		return fmt.Errorf("tend thought: commit: %w", err)
 	}
 	return nil
 }
@@ -770,7 +502,7 @@ func (s *Store) TransitionPostTendResolutionStrict(id int64, next core.State, no
 		return fmt.Errorf("post-tend transition: invalid thought ID")
 	}
 
-	if next != core.StateResting && next != core.StateEvolved && next != core.StateReleased && next != core.StateArchived {
+	if next != core.StateResting && next != core.StateEvolved && next != core.StateArchived {
 		return fmt.Errorf("post-tend transition: invalid next state %q", next)
 	}
 
@@ -797,17 +529,10 @@ func (s *Store) TransitionPostTendResolutionStrict(id int64, next core.State, no
 	}
 
 	nowTime := time.Now().UTC()
-	now := nowTime.Format(time.RFC3339Nano)
-
-	var noteValue any
-	if note != nil && strings.TrimSpace(*note) != "" {
-		noteValue = *note
-	} else {
-		noteValue = nil
-	}
+	now := formatTimestamp(nowTime)
 
 	if next == core.StateResting {
-		eligibilityAt := nowTime.Add(core.SettleDuration).Format(time.RFC3339Nano)
+		eligibilityAt := formatTimestamp(nowTime.Add(time.Duration(s.settleDuration.Load())))
 		_, err = tx.Exec(
 			`UPDATE thoughts
 			 SET current_state = ?,
@@ -837,18 +562,8 @@ func (s *Store) TransitionPostTendResolutionStrict(id int64, next core.State, no
 		}
 	}
 
-	_, err = tx.Exec(
-		`INSERT INTO events (thought_id, kind, at, previous_state, next_state, note)
-		 VALUES (?, ?, ?, ?, ?, ?)`,
-		id,
-		"state_change",
-		now,
-		string(prev),
-		string(next),
-		noteValue,
-	)
-	if err != nil {
-		return fmt.Errorf("post-tend transition: insert event: %w", err)
+	if err := insertEvent(tx, id, "state_change", &prev, &next, note); err != nil {
+		return err
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -858,20 +573,20 @@ func (s *Store) TransitionPostTendResolutionStrict(id int64, next core.State, no
 	return nil
 }
 
-func (s *Store) ToEvolve(id int64) error {
+func (s *Store) Evolve(id int64) error {
 	if s == nil {
-		return fmt.Errorf("to evolve: store is nil")
+		return fmt.Errorf("evolve: store is nil")
 	}
 	if s.db == nil {
-		return fmt.Errorf("to evolve: db is nil")
+		return fmt.Errorf("evolve: db is nil")
 	}
 	if id <= 0 {
-		return fmt.Errorf("to evolve: invalid thought ID")
+		return fmt.Errorf("evolve: invalid thought ID")
 	}
 
 	tx, err := s.db.Begin()
 	if err != nil {
-		return fmt.Errorf("to evolve: begin tx: %w", err)
+		return fmt.Errorf("evolve: begin tx: %w", err)
 	}
 	defer func() {
 		_ = tx.Rollback()
@@ -881,17 +596,17 @@ func (s *Store) ToEvolve(id int64) error {
 	row := tx.QueryRow(`SELECT current_state FROM thoughts WHERE id = ?`, id)
 	if err := row.Scan(&prevStateStr); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return fmt.Errorf("to evolve: not found")
+			return fmt.Errorf("evolve: not found")
 		}
-		return fmt.Errorf("to evolve: read current_state: %w", err)
+		return fmt.Errorf("evolve: read current_state: %w", err)
 	}
 
 	prev := core.State(prevStateStr)
-	if prev == core.StateEvolved || prev == core.StateReleased || prev == core.StateArchived {
-		return fmt.Errorf("to evolve: thought is in terminal state (%s)", prev)
+	if prev == core.StateEvolved || prev == core.StateArchived {
+		return fmt.Errorf("evolve: thought is in terminal state (%s)", prev)
 	}
 
-	now := time.Now().UTC().Format(time.RFC3339Nano)
+	now := nowTimestamp()
 	state := core.StateEvolved
 
 	sqlQuery := `UPDATE thoughts
@@ -901,43 +616,42 @@ func (s *Store) ToEvolve(id int64) error {
 	res, err := tx.Exec(sqlQuery, state, now, id)
 
 	if err != nil {
-		return fmt.Errorf("to evolve: update thoughts: %w", err)
+		return fmt.Errorf("evolve: update thoughts: %w", err)
 	}
 
 	rows, err := res.RowsAffected()
 	if err != nil {
-		return fmt.Errorf("to evolve: rows affected: %w", err)
+		return fmt.Errorf("evolve: rows affected: %w", err)
 	}
 	if rows == 0 {
-		return fmt.Errorf("to evolve: not found")
+		return fmt.Errorf("evolve: not found")
 	}
 
-	_, err = tx.Exec(`INSERT INTO events (thought_id, kind, at, previous_state, next_state, note) VALUES (?, ?, ?, ?, ?, ?)`, id, "state_change", now, string(prev), string(state), nil)
-	if err != nil {
-		return fmt.Errorf("to evolve: insert event: %w", err)
+	if err := insertEvent(tx, id, "state_change", &prev, &state, nil); err != nil {
+		return err
 	}
 
 	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("to evolve: commit: %w", err)
+		return fmt.Errorf("evolve: commit: %w", err)
 	}
 	return nil
 }
 
-// ToArchive marks a thought as archived and appends a state-change event.
-func (s *Store) ToArchive(id int64) error {
+// Archive marks a thought as archived and appends a state-change event.
+func (s *Store) Archive(id int64) error {
 	if s == nil {
-		return fmt.Errorf("to archive: store is nil")
+		return fmt.Errorf("archive: store is nil")
 	}
 	if s.db == nil {
-		return fmt.Errorf("to archive: db is nil")
+		return fmt.Errorf("archive: db is nil")
 	}
 	if id <= 0 {
-		return fmt.Errorf("to archive: invalid thought ID")
+		return fmt.Errorf("archive: invalid thought ID")
 	}
 
 	tx, err := s.db.Begin()
 	if err != nil {
-		return fmt.Errorf("to archive: begin tx: %w", err)
+		return fmt.Errorf("archive: begin tx: %w", err)
 	}
 	defer func() {
 		_ = tx.Rollback()
@@ -947,17 +661,17 @@ func (s *Store) ToArchive(id int64) error {
 	row := tx.QueryRow(`SELECT current_state FROM thoughts WHERE id = ?`, id)
 	if err := row.Scan(&prevStateStr); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return fmt.Errorf("to archive: not found")
+			return fmt.Errorf("archive: not found")
 		}
-		return fmt.Errorf("to archive: read current_state: %w", err)
+		return fmt.Errorf("archive: read current_state: %w", err)
 	}
 
 	prev := core.State(prevStateStr)
-	if prev == core.StateEvolved || prev == core.StateReleased || prev == core.StateArchived {
-		return fmt.Errorf("to archive: thought is in terminal state (%s)", prev)
+	if prev == core.StateEvolved || prev == core.StateArchived {
+		return fmt.Errorf("archive: thought is in terminal state (%s)", prev)
 	}
 
-	now := time.Now().UTC().Format(time.RFC3339Nano)
+	now := nowTimestamp()
 	state := core.StateArchived
 
 	res, err := tx.Exec(
@@ -970,39 +684,29 @@ func (s *Store) ToArchive(id int64) error {
 		id,
 	)
 	if err != nil {
-		return fmt.Errorf("to archive: update thoughts: %w", err)
+		return fmt.Errorf("archive: update thoughts: %w", err)
 	}
 
 	rows, err := res.RowsAffected()
 	if err != nil {
-		return fmt.Errorf("to archive: rows affected: %w", err)
+		return fmt.Errorf("archive: rows affected: %w", err)
 	}
 	if rows == 0 {
-		return fmt.Errorf("to archive: not found")
+		return fmt.Errorf("archive: not found")
 	}
 
-	_, err = tx.Exec(
-		`INSERT INTO events (thought_id, kind, at, previous_state, next_state, note)
-		 VALUES (?, ?, ?, ?, ?, ?)`,
-		id,
-		"state_change",
-		now,
-		string(prev),
-		string(state),
-		nil,
-	)
-	if err != nil {
-		return fmt.Errorf("to archive: insert event: %w", err)
+	if err := insertEvent(tx, id, "state_change", &prev, &state, nil); err != nil {
+		return err
 	}
 
 	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("to archive: commit: %w", err)
+		return fmt.Errorf("archive: commit: %w", err)
 	}
 	return nil
 }
 
-// ReleaseThought permanently deletes a thought and its associated events.
-func (s *Store) ReleaseThought(id int64) error {
+// Release permanently deletes a thought and its events in a single transaction.
+func (s *Store) Release(id int64) error {
 	if s == nil {
 		return fmt.Errorf("release thought: store is nil")
 	}
@@ -1054,7 +758,7 @@ func (s *Store) CountTendReady() (int, error) {
 		return 0, fmt.Errorf("count tend ready: db is nil")
 	}
 
-	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+	nowStr := nowTimestamp()
 	var n int
 	err := s.db.QueryRow(
 		`SELECT COUNT(*)
@@ -1081,197 +785,18 @@ func (s *Store) DidCountTendChange(newCount int) bool {
 		return false
 	}
 
-	_ = s.ensureAppStateTable()
-
-	var oldValue string
-	err := s.db.QueryRow(`SELECT value FROM app_state WHERE key = ?`, appStateKeyLastTendReadyCount).Scan(&oldValue)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			_ = s.setAppStateInt(appStateKeyLastTendReadyCount, newCount)
-			return true
-		}
-		return false
-	}
-
-	oldCount, err := strconv.Atoi(strings.TrimSpace(oldValue))
-	if err != nil {
-		_ = s.setAppStateInt(appStateKeyLastTendReadyCount, newCount)
-		return true
-	}
-
-	if oldCount == newCount {
-		return false
-	}
-
-	_ = s.setAppStateInt(appStateKeyLastTendReadyCount, newCount)
-	return true
-}
-
-func (s *Store) ensureAppStateTable() error {
-	if s == nil || s.db == nil {
-		return fmt.Errorf("ensure app_state: store/db is nil")
-	}
-	_, err := s.db.Exec(`
-		CREATE TABLE IF NOT EXISTS app_state (
-			key TEXT PRIMARY KEY,
-			value TEXT NOT NULL,
-			updated_at TEXT NOT NULL
-		);
-	`)
-	if err != nil {
-		return fmt.Errorf("ensure app_state: %w", err)
-	}
-	return nil
-}
-
-func (s *Store) setAppStateInt(key string, value int) error {
-	if s == nil || s.db == nil {
-		return fmt.Errorf("set app_state: store/db is nil")
-	}
-	if strings.TrimSpace(key) == "" {
-		return fmt.Errorf("set app_state: empty key")
-	}
-	now := time.Now().UTC().Format(time.RFC3339Nano)
-	_, err := s.db.Exec(
+	result, err := s.db.Exec(
 		`INSERT INTO app_state(key, value, updated_at)
 		 VALUES (?, ?, ?)
-		 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
-		key,
-		strconv.Itoa(value),
-		now,
+		 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+		 WHERE app_state.value <> excluded.value`,
+		appStateKeyLastTendReadyCount,
+		strconv.Itoa(newCount),
+		nowTimestamp(),
 	)
 	if err != nil {
-		return fmt.Errorf("set app_state: upsert: %w", err)
+		return false
 	}
-	return nil
-}
-
-// ReindexThoughtIDs renumbers thought IDs to be contiguous (1..N) and rewrites event foreign keys.
-// This is a UX nicety for a local-only CLI and is intended to be called after deletions.
-func (s *Store) ReindexThoughtIDs() error {
-	if s == nil {
-		return fmt.Errorf("reindex thought ids: store is nil")
-	}
-	if s.db == nil {
-		return fmt.Errorf("reindex thought ids: db is nil")
-	}
-
-	tx, err := s.db.Begin()
-	if err != nil {
-		return fmt.Errorf("reindex thought ids: begin tx: %w", err)
-	}
-	defer func() {
-		_ = tx.Rollback()
-	}()
-
-	// Map old IDs to new contiguous IDs.
-	_, err = tx.Exec(`CREATE TEMP TABLE IF NOT EXISTS thought_id_map (old_id INTEGER PRIMARY KEY, new_id INTEGER NOT NULL);`)
-	if err != nil {
-		return fmt.Errorf("reindex thought ids: create map: %w", err)
-	}
-	_, err = tx.Exec(`DELETE FROM thought_id_map;`)
-	if err != nil {
-		return fmt.Errorf("reindex thought ids: clear map: %w", err)
-	}
-	_, err = tx.Exec(`
-		INSERT INTO thought_id_map(old_id, new_id)
-		SELECT id, ROW_NUMBER() OVER (ORDER BY id)
-		FROM thoughts
-		ORDER BY id;
-	`)
-	if err != nil {
-		return fmt.Errorf("reindex thought ids: populate map: %w", err)
-	}
-
-	// Create new tables.
-	_, err = tx.Exec(`
-		CREATE TABLE thoughts_new (
-			id INTEGER PRIMARY KEY AUTOINCREMENT,
-			content TEXT NOT NULL,
-			current_state TEXT NOT NULL,
-			tend_counter INTEGER NOT NULL DEFAULT 0,
-			created_at TEXT NOT NULL,
-			updated_at TEXT NOT NULL,
-			last_tended_at TEXT NULL,
-			eligibility_at TEXT NOT NULL,
-			valence INTEGER NULL,
-			energy INTEGER NULL
-		);
-	`)
-	if err != nil {
-		return fmt.Errorf("reindex thought ids: create thoughts_new: %w", err)
-	}
-
-	_, err = tx.Exec(`
-		CREATE TABLE events_new (
-			id INTEGER PRIMARY KEY AUTOINCREMENT,
-			thought_id INTEGER NOT NULL,
-			kind TEXT NOT NULL,
-			at TEXT NOT NULL,
-			previous_state TEXT NULL,
-			next_state TEXT NULL,
-			note TEXT NULL,
-			FOREIGN KEY(thought_id) REFERENCES thoughts_new(id)
-		);
-	`)
-	if err != nil {
-		return fmt.Errorf("reindex thought ids: create events_new: %w", err)
-	}
-
-	// Copy data with remapped IDs.
-	_, err = tx.Exec(`
-		INSERT INTO thoughts_new (id, content, current_state, tend_counter, created_at, updated_at, last_tended_at, eligibility_at, valence, energy)
-		SELECT m.new_id, t.content, t.current_state, t.tend_counter, t.created_at, t.updated_at, t.last_tended_at, t.eligibility_at, t.valence, t.energy
-		FROM thoughts t
-		JOIN thought_id_map m ON m.old_id = t.id
-		ORDER BY m.new_id;
-	`)
-	if err != nil {
-		return fmt.Errorf("reindex thought ids: copy thoughts: %w", err)
-	}
-
-	_, err = tx.Exec(`
-		INSERT INTO events_new (id, thought_id, kind, at, previous_state, next_state, note)
-		SELECT e.id, m.new_id, e.kind, e.at, e.previous_state, e.next_state, e.note
-		FROM events e
-		JOIN thought_id_map m ON m.old_id = e.thought_id
-		ORDER BY e.id;
-	`)
-	if err != nil {
-		return fmt.Errorf("reindex thought ids: copy events: %w", err)
-	}
-
-	// Drop old tables and swap in the new ones.
-	_, err = tx.Exec(`DROP TABLE events;`)
-	if err != nil {
-		return fmt.Errorf("reindex thought ids: drop events: %w", err)
-	}
-	_, err = tx.Exec(`DROP TABLE thoughts;`)
-	if err != nil {
-		return fmt.Errorf("reindex thought ids: drop thoughts: %w", err)
-	}
-
-	_, err = tx.Exec(`ALTER TABLE thoughts_new RENAME TO thoughts;`)
-	if err != nil {
-		return fmt.Errorf("reindex thought ids: rename thoughts: %w", err)
-	}
-	_, err = tx.Exec(`ALTER TABLE events_new RENAME TO events;`)
-	if err != nil {
-		return fmt.Errorf("reindex thought ids: rename events: %w", err)
-	}
-
-	// Recreate indexes.
-	_, err = tx.Exec(`CREATE INDEX IF NOT EXISTS idx_thoughts_state_eligibility ON thoughts(current_state, eligibility_at);`)
-	if err != nil {
-		return fmt.Errorf("reindex thought ids: create idx_thoughts_state_eligibility: %w", err)
-	}
-	_, err = tx.Exec(`CREATE INDEX IF NOT EXISTS idx_events_thought_id_at ON events(thought_id, at);`)
-	if err != nil {
-		return fmt.Errorf("reindex thought ids: create idx_events_thought_id_at: %w", err)
-	}
-
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("reindex thought ids: commit: %w", err)
-	}
-	return nil
+	changed, err := result.RowsAffected()
+	return err == nil && changed > 0
 }

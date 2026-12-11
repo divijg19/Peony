@@ -9,9 +9,9 @@ import (
 	"github.com/divijg19/peony/internal/app"
 	"github.com/divijg19/peony/internal/config"
 	"github.com/divijg19/peony/internal/core"
+	"github.com/divijg19/peony/internal/textutil"
+	"github.com/divijg19/peony/internal/version"
 )
-
-const peonyVersion = "v0.4"
 
 type commandSpec struct {
 	Name    string
@@ -21,19 +21,19 @@ type commandSpec struct {
 }
 
 var commandSpecs = []commandSpec{
-	{Name: "help", Aliases: []string{"h"}, Usage: "help [command]", Help: "Show Bloom command help."},
-	{Name: "version", Aliases: []string{"-v"}, Usage: "version", Help: "Show the Peony version."},
+	{Name: "help", Aliases: []string{"h", "-h", "--help"}, Usage: "help [command]", Help: "Show Bloom command help."},
+	{Name: "version", Aliases: []string{"-v", "--version"}, Usage: "version", Help: "Show the Peony version."},
 	{Name: "add", Aliases: []string{"a"}, Usage: "add [content]", Help: "Capture a thought, or open capture when content is omitted."},
 	{Name: "view", Aliases: []string{"v"}, Usage: "view [id|state]", Help: "Read visible thoughts, a thought by id, or a state filter."},
 	{Name: "tend", Aliases: []string{"t"}, Usage: "tend [id]", Help: "List ready thoughts or open a thought for tending."},
 	{Name: "release", Aliases: []string{"r"}, Usage: "release <id>", Help: "Ask before permanently releasing a thought."},
 	{Name: "evolve", Aliases: []string{"e"}, Usage: "evolve [id]", Help: "List evolved thoughts or mark one evolved."},
-	{Name: "config", Aliases: []string{"configure", "c"}, Usage: "config [settleDuration <duration>|editor]", Help: "View or update configuration."},
+	{Name: "config", Aliases: []string{"configure", "c"}, Usage: "config [settle-duration <duration>|editor]", Help: "View or update configuration."},
 	{Name: "tui", Usage: "tui", Help: "Report that Bloom is already open."},
 }
 
 func (m *Model) runCommand(line string) {
-	args, err := parseCommandLine(line)
+	args, err := textutil.SplitCommand(line)
 	if err != nil {
 		m.mode = ModeBrowse
 		m.focus = FocusQueue
@@ -48,7 +48,7 @@ func (m *Model) runCommand(line string) {
 		return
 	}
 
-	cmd := args[0]
+	cmd := strings.ToLower(args[0])
 	rest := args[1:]
 	m.mode = ModeBrowse
 	m.focus = FocusQueue
@@ -56,23 +56,23 @@ func (m *Model) runCommand(line string) {
 	m.status = ""
 
 	switch canonicalCommand(cmd) {
-	case "help", "h":
+	case "help":
 		m.setOutput("Help", commandHelp(rest), OutputHelp, "help", true)
 		m.status = "Help opened."
-	case "version", "-v":
-		m.setOutput("Version", []string{"Peony " + peonyVersion}, OutputCommand, "version", false)
+	case "version":
+		m.setOutput("Version", []string{"peony " + version.Current()}, OutputCommand, "version", false)
 		m.status = "Version shown."
-	case "add", "a":
+	case "add":
 		m.commandAdd(rest)
-	case "view", "v":
+	case "view":
 		m.commandView(rest)
-	case "tend", "t":
+	case "tend":
 		m.commandTend(rest)
-	case "release", "r":
+	case "release":
 		m.commandRelease(rest)
-	case "evolve", "e":
+	case "evolve":
 		m.commandEvolve(rest)
-	case "config", "configure", "c":
+	case "config":
 		m.commandConfig(rest)
 	case "tui":
 		m.setOutput("TUI", []string{"Bloom is already open."}, OutputCommand, "tui", false)
@@ -91,11 +91,7 @@ func (m *Model) runCommand(line string) {
 func (m *Model) commandAdd(args []string) {
 	content := strings.TrimSpace(strings.Join(args, " "))
 	if content == "" {
-		m.mode = ModeCapture
-		m.focus = FocusPrompt
-		m.addBox.Reset()
-		m.addBox.Focus()
-		m.status = ""
+		m.startCapture()
 		m.setOutput("Capture", []string{"Capture opened."}, OutputCommand, "add", false)
 		return
 	}
@@ -105,8 +101,9 @@ func (m *Model) commandAdd(args []string) {
 		m.setOutput("Command error", []string{err.Error()}, OutputError, "add", true)
 		return
 	}
-	m.reloadPreserving(id)
-	m.status = fmt.Sprintf("Saved as #%d.", id)
+	if !m.refreshAfterChange(id, fmt.Sprintf("Saved as #%d.", id)) {
+		return
+	}
 	m.setOutput("Capture", []string{fmt.Sprintf("Saved as #%d", id)}, OutputCommand, "add", false)
 }
 
@@ -139,18 +136,18 @@ func (m *Model) commandView(args []string) {
 		m.status = fmt.Sprintf("Viewing #%d.", id)
 		return
 	}
-	state, ok := parseState(arg)
+	state, ok := core.ParseState(strings.ToLower(arg))
 	if !ok {
 		m.setOutput("Command error", []string{"view: invalid filter"}, OutputError, "view", true)
 		m.status = "Command filter was not recognized."
 		return
 	}
-	snapshot, err := m.service.Snapshot(state, "")
+	thoughts, err := m.service.ThoughtsByState(state, "")
 	if err != nil {
 		m.commandError(err)
 		return
 	}
-	lines := thoughtTable("View "+string(state), gardenThoughts(snapshot.Thoughts), 10)
+	lines := thoughtTable("View "+string(state), bloomThoughts(thoughts), 10)
 	m.setOutput("View "+string(state), lines, OutputCommand, "view "+string(state), len(lines) > 3)
 	m.status = "View shown."
 }
@@ -193,25 +190,23 @@ func (m *Model) commandRelease(args []string) {
 		m.status = "Command id was not valid."
 		return
 	}
-	if _, err := m.service.Thought(id); err != nil {
+	item, err := m.service.Thought(id)
+	if err != nil {
 		m.commandError(err)
 		return
 	}
-	m.pendingReleaseID = id
-	m.mode = ModeReleaseConfirm
-	m.focus = FocusPrompt
+	m.confirmRelease(item.Thought)
 	m.setOutput("Release", []string{fmt.Sprintf("Confirm release of #%d.", id)}, OutputWarning, "release", false)
-	m.status = ""
 }
 
 func (m *Model) commandEvolve(args []string) {
 	if len(args) == 0 {
-		snapshot, err := m.service.Snapshot(core.StateEvolved, "")
+		thoughts, err := m.service.ThoughtsByState(core.StateEvolved, "")
 		if err != nil {
 			m.commandError(err)
 			return
 		}
-		lines := thoughtTable("Evolved thoughts", gardenThoughts(snapshot.Thoughts), 10)
+		lines := thoughtTable("Evolved thoughts", bloomThoughts(thoughts), 10)
 		m.setOutput("Evolved", lines, OutputCommand, "evolve", len(lines) > 3)
 		m.status = "Evolved list shown."
 		return
@@ -231,8 +226,9 @@ func (m *Model) commandEvolve(args []string) {
 		m.commandError(err)
 		return
 	}
-	m.reloadPreserving(id)
-	m.status = fmt.Sprintf("Evolved #%d.", id)
+	if !m.refreshAfterChange(id, fmt.Sprintf("Evolved #%d.", id)) {
+		return
+	}
 	m.setOutput("Evolve", []string{fmt.Sprintf("Evolved #%d.", id)}, OutputCommand, "evolve", false)
 }
 
@@ -253,24 +249,30 @@ func (m *Model) commandConfig(args []string) {
 		m.status = "Config editor selection needs the CLI."
 		return
 	}
-	if len(args) >= 1 && (args[0] == "--settleDuration" || args[0] == "settleDuration") {
-		if len(args) < 2 || strings.TrimSpace(args[1]) == "" {
-			m.setOutput("Command error", []string{"config settleDuration: provide a duration, for example 24h"}, OutputError, "config", true)
+	if len(args) >= 1 && (args[0] == "--settle-duration" || args[0] == "settle-duration" || strings.HasPrefix(args[0], "--settle-duration=")) {
+		value := ""
+		if after, ok := strings.CutPrefix(args[0], "--settle-duration="); ok {
+			value = after
+		} else if len(args) >= 2 {
+			value = args[1]
+		}
+		if strings.TrimSpace(value) == "" {
+			m.setOutput("Command error", []string{"config settle-duration: provide a duration, for example 24h"}, OutputError, "config", true)
 			m.status = "Config duration missing."
 			return
 		}
-		dur, err := time.ParseDuration(args[1])
-		if err != nil {
+		dur, err := time.ParseDuration(value)
+		if err != nil || dur <= 0 {
 			m.setOutput("Command error", []string{"config: invalid settle duration"}, OutputError, "config", true)
 			m.status = "Config duration was invalid."
 			return
 		}
 		cfg.SettleDuration = dur.String()
-		core.SettleDuration = dur
 		if err := config.Save(cfg); err != nil {
 			m.commandError(fmt.Errorf("config: %w", err))
 			return
 		}
+		m.service.SetSettleDuration(dur)
 		lines := configLines(cfg)
 		m.setOutput("Config", lines, OutputCommand, "config", len(lines) > 3)
 		m.status = "Config saved."
@@ -296,30 +298,26 @@ func (m *Model) startTendByID(id int64) {
 		m.status = "This thought is still settling."
 		return
 	}
-	m.mode = ModeTend
-	m.focus = FocusPrompt
-	m.tendID = id
-	m.tendFocus = 0
-	m.tendContent.SetValue(item.Thought.Content)
-	m.tendNote.Reset()
-	m.focusTendInput()
+	if !m.editThought(item.Thought) {
+		m.setOutput("Tend", []string{m.status}, OutputWarning, "tend", true)
+		return
+	}
 	m.setOutput("Tend", []string{fmt.Sprintf("Tending #%d.", id)}, OutputCommand, "tend", false)
-	m.status = ""
 }
 
 func commandHelp(args []string) []string {
 	if len(args) == 0 {
-		lines := []string{"Peony commands"}
+		lines := []string{"Bloom commands"}
 		for _, spec := range commandSpecs {
 			lines = append(lines, fmt.Sprintf("%-28s %s", spec.Usage, spec.Help))
 		}
 		return lines
 	}
-	name := canonicalCommand(strings.TrimPrefix(args[0], "--"))
+	name := canonicalCommand(strings.ToLower(strings.TrimPrefix(args[0], "--")))
 	for _, spec := range commandSpecs {
 		if spec.Name == name {
 			return []string{
-				"peony " + spec.Name,
+				":" + spec.Name,
 				spec.Help,
 				"Usage: " + spec.Usage,
 			}
@@ -354,63 +352,6 @@ func commandSuggestion(value string) string {
 		}
 	}
 	return ""
-}
-
-func parseCommandLine(line string) ([]string, error) {
-	args := []string{}
-	var current strings.Builder
-	var quote rune
-	escaped := false
-	for _, r := range strings.TrimSpace(line) {
-		if escaped {
-			current.WriteRune(r)
-			escaped = false
-			continue
-		}
-		if r == '\\' {
-			escaped = true
-			continue
-		}
-		if quote != 0 {
-			if r == quote {
-				quote = 0
-			} else {
-				current.WriteRune(r)
-			}
-			continue
-		}
-		if r == '"' || r == '\'' {
-			quote = r
-			continue
-		}
-		if r == ' ' || r == '\t' || r == '\n' || r == '\r' {
-			if current.Len() > 0 {
-				args = append(args, current.String())
-				current.Reset()
-			}
-			continue
-		}
-		current.WriteRune(r)
-	}
-	if escaped {
-		current.WriteRune('\\')
-	}
-	if quote != 0 {
-		return nil, fmt.Errorf("unterminated quote in command")
-	}
-	if current.Len() > 0 {
-		args = append(args, current.String())
-	}
-	return args, nil
-}
-
-func parseState(value string) (core.State, bool) {
-	switch value {
-	case "captured", "resting", "tended", "evolved", "released", "archived":
-		return core.State(value), true
-	default:
-		return "", false
-	}
 }
 
 func thoughtTable(title string, thoughts []core.Thought, limit int) []string {
@@ -466,14 +407,6 @@ func bloomThoughts(items []app.BloomThought) []core.Thought {
 	return thoughts
 }
 
-func gardenThoughts(items []app.GardenThought) []core.Thought {
-	thoughts := make([]core.Thought, 0, len(items))
-	for _, item := range items {
-		thoughts = append(thoughts, item.Thought)
-	}
-	return thoughts
-}
-
 func configLines(cfg config.Config) []string {
 	path, err := config.ConfigPath()
 	lines := []string{}
@@ -486,6 +419,6 @@ func configLines(cfg config.Config) []string {
 	} else {
 		lines = append(lines, "Editor: "+cfg.Editor)
 	}
-	lines = append(lines, "SettleDuration: "+config.SettleDuration(cfg).String())
+	lines = append(lines, "Settle duration: "+config.SettleDuration(cfg).String())
 	return lines
 }

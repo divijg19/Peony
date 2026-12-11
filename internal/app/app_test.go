@@ -9,7 +9,7 @@ import (
 	"github.com/divijg19/peony/internal/storage"
 )
 
-func newTestService(t *testing.T) *Service {
+func newTestService(t testing.TB) *Service {
 	t.Helper()
 	db, err := storage.Open(filepath.Join(t.TempDir(), "peony.db"))
 	if err != nil {
@@ -22,20 +22,58 @@ func newTestService(t *testing.T) *Service {
 	if err != nil {
 		t.Fatalf("new service: %v", err)
 	}
+	service.SetSettleDuration(0)
 	return service
 }
 
-func withSettleDuration(t *testing.T, duration time.Duration) {
-	t.Helper()
-	previous := core.SettleDuration
-	core.SettleDuration = duration
-	t.Cleanup(func() {
-		core.SettleDuration = previous
-	})
+func TestSnapshotSearchMatchesEventNotesWithoutLoadingHistories(t *testing.T) {
+	service := newTestService(t)
+	id, err := service.Capture("draft content")
+	if err != nil {
+		t.Fatal(err)
+	}
+	item, err := service.Thought(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	note := "Décision"
+	if err := service.Tend(item.Thought, item.Thought.Content, &note); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := service.SnapshotBloom(BloomFilterAll, "DÉCISION")
+	if err != nil || len(snapshot.Thoughts) != 1 || snapshot.Thoughts[0].Thought.ID != id || len(snapshot.Thoughts[0].Events) != 0 {
+		t.Fatalf("note search: snapshot=%+v, err=%v", snapshot, err)
+	}
+	events, err := service.ThoughtEvents(id)
+	if err != nil || len(events) != 2 || events[1].Note == nil || *events[1].Note != note {
+		t.Fatalf("selected history: events=%+v, err=%v", events, err)
+	}
+}
+
+func BenchmarkBloomSnapshot(b *testing.B) {
+	service := newTestService(b)
+	for range 500 {
+		if _, err := service.Capture("notes for a future decision"); err != nil {
+			b.Fatal(err)
+		}
+	}
+	for _, query := range []string{"", "decision"} {
+		name := query
+		if name == "" {
+			name = "queue"
+		}
+		b.Run(name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := service.SnapshotBloom(BloomFilterAll, query); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
 }
 
 func TestCaptureSnapshotAndSearch(t *testing.T) {
-	withSettleDuration(t, 0)
 	service := newTestService(t)
 
 	firstID, err := service.Capture("  learn softer terminal design  ")
@@ -49,7 +87,7 @@ func TestCaptureSnapshotAndSearch(t *testing.T) {
 		t.Fatalf("capture second: %v", err)
 	}
 
-	snapshot, err := service.Snapshot("", "soft")
+	snapshot, err := service.SnapshotBloom(BloomFilterAll, "soft")
 	if err != nil {
 		t.Fatalf("snapshot: %v", err)
 	}
@@ -67,31 +105,8 @@ func TestCaptureSnapshotAndSearch(t *testing.T) {
 	}
 }
 
-func TestBuildZonesGroupsThoughtsByBloomMeaning(t *testing.T) {
-	zones := buildZones([]GardenThought{
-		{Thought: core.Thought{ID: 1, CurrentState: core.StateCaptured}, Ready: true},
-		{Thought: core.Thought{ID: 2, CurrentState: core.StateResting}},
-		{Thought: core.Thought{ID: 3, CurrentState: core.StateEvolved}},
-		{Thought: core.Thought{ID: 4, CurrentState: core.StateTended}},
-	})
-
-	if len(zones) != 3 {
-		t.Fatalf("zone count = %d, want 3", len(zones))
-	}
-	if zones[0].Kind != ZoneReady || len(zones[0].Thoughts) != 2 {
-		t.Fatalf("ready zone = %s/%d, want ready/2", zones[0].Kind, len(zones[0].Thoughts))
-	}
-	if zones[1].Kind != ZoneResting || len(zones[1].Thoughts) != 1 {
-		t.Fatalf("resting zone = %s/%d, want resting/1", zones[1].Kind, len(zones[1].Thoughts))
-	}
-	if zones[2].Kind != ZoneMemory || len(zones[2].Thoughts) != 1 {
-		t.Fatalf("memory zone = %s/%d, want memory/1", zones[2].Kind, len(zones[2].Thoughts))
-	}
-}
-
 func TestSnapshotBloomFocusedQueueFiltersAndCounts(t *testing.T) {
 	service := newTestService(t)
-	withSettleDuration(t, 0)
 	readyID, err := service.Capture("ready item")
 	if err != nil {
 		t.Fatalf("capture ready: %v", err)
@@ -100,14 +115,17 @@ func TestSnapshotBloomFocusedQueueFiltersAndCounts(t *testing.T) {
 	if err != nil {
 		t.Fatalf("capture tended: %v", err)
 	}
-	if err := service.Tend(tendedID, "tended item", nil); err != nil {
+	tended, err := service.Thought(tendedID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := service.Tend(tended.Thought, "tended item", nil); err != nil {
 		t.Fatalf("tend: %v", err)
 	}
 
-	previous := core.SettleDuration
-	core.SettleDuration = time.Hour
+	service.SetSettleDuration(time.Hour)
 	restingID, err := service.Capture("resting item")
-	core.SettleDuration = previous
+	service.SetSettleDuration(0)
 	if err != nil {
 		t.Fatalf("capture resting: %v", err)
 	}
@@ -165,7 +183,6 @@ func TestSnapshotBloomFocusedQueueFiltersAndCounts(t *testing.T) {
 }
 
 func TestTendRestEvolveArchiveAndRelease(t *testing.T) {
-	withSettleDuration(t, 0)
 	service := newTestService(t)
 
 	firstID, err := service.Capture("first thought")
@@ -182,26 +199,30 @@ func TestTendRestEvolveArchiveAndRelease(t *testing.T) {
 	}
 
 	note := "made it clearer"
-	if err := service.Tend(firstID, "first thought, revised", &note); err != nil {
+	first, err := service.Thought(firstID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := service.Tend(first.Thought, "first thought, revised", &note); err != nil {
 		t.Fatalf("tend: %v", err)
 	}
-	snapshot, err := service.Snapshot(core.StateTended, "")
+	snapshot, err := service.ThoughtsByState(core.StateTended, "")
 	if err != nil {
 		t.Fatalf("snapshot tended: %v", err)
 	}
-	if len(snapshot.Thoughts) != 1 || snapshot.Thoughts[0].Thought.Content != "first thought, revised" {
-		t.Fatalf("unexpected tended snapshot: %+v", snapshot.Thoughts)
+	if len(snapshot) != 1 || snapshot[0].Thought.Content != "first thought, revised" {
+		t.Fatalf("unexpected tended snapshot: %+v", snapshot)
 	}
 
 	if err := service.Rest(firstID, nil); err != nil {
 		t.Fatalf("rest: %v", err)
 	}
-	snapshot, err = service.Snapshot(core.StateResting, "")
+	snapshot, err = service.ThoughtsByState(core.StateResting, "")
 	if err != nil {
 		t.Fatalf("snapshot resting: %v", err)
 	}
-	if len(snapshot.Thoughts) != 1 || snapshot.Thoughts[0].Thought.ID != firstID {
-		t.Fatalf("rested thought missing: %+v", snapshot.Thoughts)
+	if len(snapshot) != 1 || snapshot[0].Thought.ID != firstID {
+		t.Fatalf("rested thought missing: %+v", snapshot)
 	}
 
 	if err := service.Evolve(secondID); err != nil {
@@ -214,18 +235,18 @@ func TestTendRestEvolveArchiveAndRelease(t *testing.T) {
 		t.Fatalf("release permanent: %v", err)
 	}
 
-	snapshot, err = service.Snapshot("", "")
+	snapshot, err = service.ThoughtsByState("", "")
 	if err != nil {
 		t.Fatalf("snapshot all: %v", err)
 	}
-	if len(snapshot.Thoughts) != 2 {
-		t.Fatalf("thought count after release = %d, want 2", len(snapshot.Thoughts))
+	if len(snapshot) != 2 {
+		t.Fatalf("thought count after release = %d, want 2", len(snapshot))
 	}
 	ids := map[int64]bool{}
-	for _, item := range snapshot.Thoughts {
+	for _, item := range snapshot {
 		ids[item.Thought.ID] = true
 	}
-	if !ids[1] || !ids[2] {
-		t.Fatalf("ids after reindex = %#v, want 1 and 2", ids)
+	if !ids[firstID] || !ids[thirdID] {
+		t.Fatalf("IDs after release = %#v, want %d and %d", ids, firstID, thirdID)
 	}
 }

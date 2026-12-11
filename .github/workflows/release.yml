@@ -7,17 +7,12 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing release tag to publish, for example v0.6.0"
+        description: "Existing release tag, e.g. v0.9.0 or v0.9.0-rc.1"
         required: true
         type: string
-      prerelease:
-        description: "Mark the GitHub release as a prerelease"
-        required: false
-        type: boolean
-        default: false
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
@@ -29,50 +24,57 @@ defaults:
 
 env:
   RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
-  PRERELEASE: ${{ github.event_name == 'workflow_dispatch' && inputs.prerelease || false }}
+  TAG_PUSH_SHA: ${{ github.event_name == 'push' && github.event.after || '' }}
 
 jobs:
   test:
     name: Validate release
+    if: github.event_name != 'push' || !github.event.deleted
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    outputs:
+      commit: ${{ steps.tag.outputs.commit }}
+      prerelease: ${{ steps.tag.outputs.prerelease }}
     steps:
       - name: Checkout release ref
         uses: actions/checkout@v7
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+          ref: refs/tags/${{ env.RELEASE_TAG }}
           fetch-depth: 0
-
-      - name: Set up Go
-        uses: actions/setup-go@v7
-        with:
-          go-version: "1.26.x"
-          cache: true
+          persist-credentials: false
 
       - name: Validate tag
+        id: tag
         run: |
           set -euo pipefail
-          if [[ ! "${RELEASE_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$ ]]; then
-            echo "Release tag must look like v1.2.3 or v1.2.3-rc.1; got '${RELEASE_TAG}'" >&2
-            exit 1
-          fi
-          git rev-parse -q --verify "refs/tags/${RELEASE_TAG}" >/dev/null
-
-      - name: Check formatting
-        run: |
-          set -euo pipefail
-          files="$(gofmt -l .)"
-          if [[ -n "${files}" ]]; then
-            echo "The following files need gofmt:"
-            echo "${files}"
+          number='(0|[1-9][0-9]*)'
+          pre_id="(${number}|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
+          build_id='[0-9A-Za-z-]+'
+          semver="^v${number}\.${number}\.${number}(-${pre_id}(\.${pre_id})*)?(\+${build_id}(\.${build_id})*)?$"
+          if [[ ! "${RELEASE_TAG}" =~ ${semver} ]]; then
+            printf 'Invalid release tag: %s\n' "${RELEASE_TAG}" >&2
             exit 1
           fi
 
-      - name: Vet
-        run: go vet ./...
+          commit="$(git rev-parse --verify "refs/tags/${RELEASE_TAG}^{commit}")"
+          if [[ "${commit}" != "$(git rev-parse HEAD)" ]]; then
+            printf 'Checked-out commit does not match %s\n' "${RELEASE_TAG}" >&2
+            exit 1
+          fi
+          if [[ -n "${TAG_PUSH_SHA:-}" && "${commit}" != "$(git rev-parse --verify "${TAG_PUSH_SHA}^{commit}")" ]]; then
+            printf 'Release tag %s moved after the triggering push\n' "${RELEASE_TAG}" >&2
+            exit 1
+          fi
 
-      - name: Test
-        run: go test ./...
+          prerelease=false
+          # A hyphen in build metadata does not make a tag a prerelease.
+          if [[ "${RELEASE_TAG%%+*}" == *-* ]]; then
+            prerelease=true
+          fi
+          printf 'commit=%s\nprerelease=%s\n' "${commit}" "${prerelease}" >> "${GITHUB_OUTPUT}"
+
+      - name: Validate Peony
+        uses: ./.github/actions/validate
 
   build:
     name: Build ${{ matrix.goos }}/${{ matrix.goarch }}
@@ -92,16 +94,17 @@ jobs:
           - goos: darwin
             goarch: arm64
     steps:
-      - name: Checkout release ref
+      - name: Checkout validated commit
         uses: actions/checkout@v7
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
-          fetch-depth: 0
+          ref: ${{ needs.test.outputs.commit }}
+          persist-credentials: false
 
       - name: Set up Go
         uses: actions/setup-go@v7
         with:
-          go-version: "1.26.x"
+          go-version: '1.27.x'
+          check-latest: true
           cache: true
 
       - name: Build archive
@@ -119,11 +122,12 @@ jobs:
 
           go build \
             -trimpath \
-            -ldflags "-s -w" \
+            -ldflags "-s -w -X github.com/divijg19/peony/internal/version.Version=${RELEASE_TAG}" \
             -o "${outdir}/peony" \
             ./cmd/peony
 
           chmod 0755 "${outdir}/peony"
+          cp LICENSE "${outdir}/LICENSE"
           {
             printf 'Peony %s\n' "${RELEASE_TAG}"
             printf 'Commit: %s\n' "${commit}"
@@ -139,12 +143,12 @@ jobs:
             --owner=0 --group=0 --numeric-owner \
             -C "${outdir}" \
             -czf "dist/${asset}.tar.gz" \
-            peony README.txt
+            LICENSE README.txt peony
 
-          tar -tzf "dist/${asset}.tar.gz" | sort | diff -u <(printf 'README.txt\npeony\n') -
+          tar -tzf "dist/${asset}.tar.gz" | sort | diff -u <(printf 'LICENSE\nREADME.txt\npeony\n') -
 
       - name: Upload packaged archive
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: peony-${{ matrix.goos }}-${{ matrix.goarch }}
           path: dist/peony_*.tar.gz
@@ -153,12 +157,22 @@ jobs:
 
   release:
     name: Publish GitHub release
-    needs: build
+    needs: [test, build]
+    concurrency:
+      group: release-publish
+      queue: max
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      - name: Checkout validated commit
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.test.outputs.commit }}
+
       - name: Download packaged archives
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@v8
         with:
           path: dist
 
@@ -180,7 +194,7 @@ jobs:
           )
           for archive in "${expected[@]}"; do
             test -s "${archive}"
-            tar -tzf "${archive}" | sort | diff -u <(printf 'README.txt\npeony\n') -
+            tar -tzf "${archive}" | sort | diff -u <(printf 'LICENSE\nREADME.txt\npeony\n') -
           done
 
           sha256sum "${expected[@]}" > checksums.txt
@@ -193,14 +207,28 @@ jobs:
           } > "peony_${RELEASE_TAG}_manifest.txt"
           ls -lh
 
+      - name: Verify release tag before publishing
+        env:
+          VALIDATED_COMMIT: ${{ needs.test.outputs.commit }}
+        run: |
+          set -euo pipefail
+          ref="refs/tags/${RELEASE_TAG}"
+          commit="$(git ls-remote --exit-code origin "${ref}" "${ref}^{}" |
+            awk -v ref="${ref}" '$2 == ref { tag = $1 } $2 == ref "^{}" { peeled = $1 } END { print (peeled ? peeled : tag) }')"
+          if [[ "${commit}" != "${VALIDATED_COMMIT}" ]]; then
+            printf 'Release tag %s moved after validation\n' "${RELEASE_TAG}" >&2
+            exit 1
+          fi
+
       - name: Publish release
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ env.RELEASE_TAG }}
           name: ${{ env.RELEASE_TAG }}
           generate_release_notes: true
-          make_latest: ${{ env.PRERELEASE != 'true' }}
-          prerelease: ${{ env.PRERELEASE == 'true' }}
+          target_commitish: ${{ needs.test.outputs.commit }}
+          make_latest: ${{ needs.test.outputs.prerelease == 'true' && 'false' || 'legacy' }}
+          prerelease: ${{ needs.test.outputs.prerelease == 'true' }}
           fail_on_unmatched_files: true
           overwrite_files: true
           files: |

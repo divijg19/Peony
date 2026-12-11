@@ -1,20 +1,22 @@
 package cli
 
 import (
+	"crypto/rand"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+
+	"github.com/divijg19/peony/internal/config"
+	"github.com/divijg19/peony/internal/textutil"
 )
 
 func buildEditorCommand(editor string, path string) (*exec.Cmd, error) {
-	trimmed := strings.TrimSpace(editor)
-	if trimmed == "" {
-		return nil, fmt.Errorf("empty editor")
+	argv, err := textutil.SplitCommand(editor)
+	if err != nil {
+		return nil, err
 	}
-
-	argv := strings.Fields(trimmed)
 	if len(argv) == 0 {
 		return nil, fmt.Errorf("empty editor")
 	}
@@ -55,8 +57,8 @@ func availableEditors() []string {
 		if _, ok := seen[candidate]; ok {
 			continue
 		}
-		argv := strings.Fields(candidate)
-		if len(argv) == 0 {
+		argv, err := textutil.SplitCommand(candidate)
+		if err != nil || len(argv) == 0 {
 			continue
 		}
 		if _, err := exec.LookPath(argv[0]); err != nil {
@@ -69,48 +71,34 @@ func availableEditors() []string {
 	return editors
 }
 
-// OpenEditorWithTemplate opens a temp file in the user's editor, then parses and returns edited content and an optional note.
-func OpenEditorWithTemplate(initialContent string, initialNote string) (content *string, note *string, err error) {
-	// ContentHeader marks the start of the editable thought content section in the editor template.
-	ContentHeader := "--- content ---"
-	// NoteHeader marks the start of the optional note section in the editor template.
-	NoteHeader := "--- note ---"
-
-	file, err := os.CreateTemp("", "peonyTend.txt")
+// openTendDraft returns the draft path once its contents are written, even if
+// the editor exits with an error or the edited draft cannot be parsed.
+func openTendDraft(initialContent string) (path string, content *string, note *string, err error) {
+	file, err := os.CreateTemp("", "peony-tend-*.txt")
 	if err != nil {
-		return nil, nil, err
+		return "", nil, nil, err
 	}
-	path := file.Name()
+	separator := "--- optional note (leave this line in place): " + rand.Text() + " ---"
 
-	defer func() {
-		os.Remove(path)
-	}()
-
-	templateContent := "// Peony tend — edit freely.\n// Thought is under the content header; note is optional.\n// If you remove the note header, everything will be treated as the thought.\n"
-
-	_, err = file.WriteString(templateContent + "\n\n" + ContentHeader + "\n" + initialContent + "\n" + NoteHeader + "\n" + initialNote)
+	_, err = file.WriteString(initialContent + "\n\n" + separator + "\n")
+	closeErr := file.Close()
 	if err != nil {
-		_ = file.Close()
-		return nil, nil, err
+		_ = os.Remove(file.Name())
+		return "", nil, nil, err
 	}
-
-	err = file.Sync()
-	if err != nil {
-		_ = file.Close()
-		return nil, nil, err
+	if closeErr != nil {
+		_ = os.Remove(file.Name())
+		return "", nil, nil, closeErr
 	}
-
-	err = file.Close()
-	if err != nil {
-		return nil, nil, err
-	}
+	path = file.Name()
 
 	var cmd *exec.Cmd
-	if cfg, _ := loadRuntimeConfig(); strings.TrimSpace(cfg.Editor) != "" {
+	if cfg, _ := config.Load(); strings.TrimSpace(cfg.Editor) != "" {
 		configured := strings.TrimSpace(cfg.Editor)
 		cmd, err = buildEditorCommand(configured, path)
 		if err != nil {
-			return nil, nil, fmt.Errorf("configured editor not found: %w", err)
+			_ = os.Remove(path)
+			return "", nil, nil, fmt.Errorf("configured editor: %w", err)
 		}
 	} else {
 		editors := []string{os.Getenv("VISUAL"), os.Getenv("EDITOR"), "nano", "vim", "vi"}
@@ -122,7 +110,8 @@ func OpenEditorWithTemplate(initialContent string, initialNote string) (content 
 			cmd = nil
 		}
 		if cmd == nil {
-			return nil, nil, fmt.Errorf("no editor found in $VISUAL/$EDITOR and no fallback (nano/vim/vi) is available")
+			_ = os.Remove(path)
+			return "", nil, nil, fmt.Errorf("no editor found in $VISUAL/$EDITOR and no fallback (nano/vim/vi) is available")
 		}
 	}
 
@@ -131,92 +120,41 @@ func OpenEditorWithTemplate(initialContent string, initialNote string) (content 
 	cmd.Stderr = os.Stderr
 	err = cmd.Run()
 	if err != nil {
-		return nil, nil, err
+		return path, nil, nil, err
 	}
 
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return nil, nil, err
+		return path, nil, nil, err
 	}
-	text := string(data)
+	content, note, err = parseEditorTemplate(string(data), separator)
+	return path, content, note, err
+}
 
-	rawLines := strings.Split(text, "\n")
-	lines := make([]string, 0, len(rawLines))
-	for _, ln := range rawLines {
-		lines = append(lines, strings.TrimRight(ln, "\r"))
-	}
-
-	stripTemplateLine := func(line string) (string, bool) {
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "//") {
-			return "", true
-		}
-		return line, false
-	}
-
-	effectiveLines := make([]string, 0, len(lines))
-	for _, ln := range lines {
-		if _, skip := stripTemplateLine(ln); skip {
-			continue
-		}
-		effectiveLines = append(effectiveLines, ln)
-	}
-
-	contentIndex := -1
-	noteIndex := -1
-	for idx, line := range effectiveLines {
-		if line == ContentHeader && contentIndex == -1 {
-			contentIndex = idx
-		}
-		if line == NoteHeader && noteIndex == -1 {
-			noteIndex = idx
+func parseEditorTemplate(text, separator string) (*string, *string, error) {
+	lines := strings.Split(text, "\n")
+	boundary := -1
+	for index, line := range lines {
+		if strings.TrimSuffix(line, "\r") == separator {
+			if boundary >= 0 {
+				return nil, nil, fmt.Errorf("draft contains more than one note separator")
+			}
+			boundary = index
 		}
 	}
-
-	var contentText string
-	var noteText string
-
-	switch {
-	case contentIndex != -1 && noteIndex != -1 && contentIndex < noteIndex:
-		contentText = strings.Join(effectiveLines[contentIndex+1:noteIndex], "\n")
-		if noteIndex+1 < len(effectiveLines) {
-			noteText = strings.Join(effectiveLines[noteIndex+1:], "\n")
-		} else {
-			noteText = ""
-		}
-
-	case contentIndex != -1 && (noteIndex == -1 || noteIndex < contentIndex):
-		contentText = strings.Join(effectiveLines[contentIndex+1:], "\n")
-		noteText = ""
-
-	case noteIndex != -1 && contentIndex == -1:
-		contentText = strings.Join(effectiveLines[:noteIndex], "\n")
-		if noteIndex+1 < len(effectiveLines) {
-			noteText = strings.Join(effectiveLines[noteIndex+1:], "\n")
-		} else {
-			noteText = ""
-		}
-
-	default:
-		contentText = strings.Join(effectiveLines, "\n")
-		noteText = ""
+	if boundary < 0 {
+		return nil, nil, fmt.Errorf("draft note separator is missing")
 	}
 
-	contentText = strings.TrimSpace(contentText)
+	contentText := strings.TrimSpace(strings.Join(lines[:boundary], "\n"))
 	if contentText == "" {
 		return nil, nil, fmt.Errorf("edited content is empty")
 	}
 
-	c := contentText
-	content = &c
-
-	noteText = strings.TrimSpace(noteText)
-	if noteText == "" {
-		note = nil
-	} else {
-		n := noteText
-		note = &n
+	noteText := strings.TrimSpace(strings.Join(lines[boundary+1:], "\n"))
+	var note *string
+	if noteText != "" {
+		note = &noteText
 	}
-
-	return content, note, nil
+	return &contentText, note, nil
 }

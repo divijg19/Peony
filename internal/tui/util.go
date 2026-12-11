@@ -5,18 +5,13 @@ import (
 	"strings"
 	"time"
 
-	"github.com/charmbracelet/lipgloss"
+	"charm.land/lipgloss/v2"
+
+	"github.com/divijg19/peony/internal/textutil"
 )
 
 func oneLine(s string, limit int) string {
-	s = strings.Join(strings.Fields(s), " ")
-	if limit <= 0 || len(s) <= limit {
-		return s
-	}
-	if limit <= 3 {
-		return s[:limit]
-	}
-	return s[:limit-3] + "..."
+	return textutil.OneLine(s, limit)
 }
 
 func relativeTime(t time.Time, now time.Time) string {
@@ -46,28 +41,8 @@ func relativeTime(t time.Time, now time.Time) string {
 	return prefix + value
 }
 
-func minInt(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
-}
-
-func maxInt(a, b int) int {
-	if a > b {
-		return a
-	}
-	return b
-}
-
 func clampInt(value, minValue, maxValue int) int {
-	if value < minValue {
-		return minValue
-	}
-	if value > maxValue {
-		return maxValue
-	}
-	return value
+	return max(minValue, min(value, maxValue))
 }
 
 func fitLines(lines []string, maxLines int) []string {
@@ -102,22 +77,19 @@ func widthLines(lines []string, width int) []string {
 }
 
 func renderBox(style lipgloss.Style, width, height int, content string) string {
-	contentWidth := maxInt(1, width-2)
-	contentHeight := maxInt(1, height-2)
-	return style.Width(contentWidth).Height(contentHeight).Render(content)
+	return style.Width(max(1, width)).Height(max(1, height)).Render(content)
 }
 
 func renderPromptBar(style lipgloss.Style, width, height int, content string) string {
-	contentWidth := maxInt(1, width-style.GetHorizontalFrameSize())
-	contentHeight := maxInt(1, height-style.GetVerticalFrameSize())
-	lines := strings.Split(content, "\n")
-	lines = fitLines(widthLines(lines, maxInt(1, contentWidth-style.GetHorizontalFrameSize())), contentHeight)
-	return exactWidth(style.Width(contentWidth).Height(contentHeight).Render(strings.Join(lines, "\n")), width)
+	textWidth := max(1, width-style.GetHorizontalFrameSize())
+	textHeight := max(1, height-style.GetVerticalFrameSize())
+	lines := fitLines(widthLines(strings.Split(content, "\n"), textWidth), textHeight)
+	return exactWidth(style.Width(max(1, width)).Height(max(1, height)).Render(strings.Join(lines, "\n")), width)
 }
 
 func renderRailRow(style lipgloss.Style, width int, content string) string {
-	contentWidth := maxInt(1, width-style.GetHorizontalFrameSize())
-	return exactWidth(style.Width(contentWidth).Render(oneLine(content, maxInt(1, contentWidth-2))), width)
+	textWidth := max(1, width-style.GetHorizontalFrameSize())
+	return exactWidth(style.Width(max(1, width)).Render(oneLine(content, textWidth)), width)
 }
 
 func alignRow(width int, left string, right string) string {
@@ -125,12 +97,12 @@ func alignRow(width int, left string, right string) string {
 	rightWidth := lipgloss.Width(right)
 	gap := width - leftWidth - rightWidth
 	if gap < 1 {
-		left = oneLine(left, maxInt(1, width-rightWidth-1))
+		left = oneLine(left, max(1, width-rightWidth-1))
 		leftWidth = lipgloss.Width(left)
 		gap = width - leftWidth - rightWidth
 	}
 	if gap < 1 {
-		right = oneLine(right, maxInt(1, width-leftWidth-1))
+		right = oneLine(right, max(1, width-leftWidth-1))
 		rightWidth = lipgloss.Width(right)
 		gap = width - leftWidth - rightWidth
 	}

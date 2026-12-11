@@ -2,18 +2,17 @@ name: CI
 
 on:
   push:
+    branches:
+      - main
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.ref }}
   cancel-in-progress: true
-
-defaults:
-  run:
-    shell: bash
 
 jobs:
   test:
@@ -23,33 +22,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
-
-      - name: Set up Go
-        uses: actions/setup-go@v7
         with:
-          go-version: "v1.26.x"
-          cache: true
+          persist-credentials: false
 
-      - name: Check formatting
-        run: |
-          files="$(gofmt -l .)"
-          if [[ -n "${files}" ]]; then
-            echo "The following files need gofmt:"
-            echo "${files}"
-            exit 1
-          fi
-
-      - name: Vet
-        run: go vet ./...
-
-      - name: Test
-        run: go test ./...
-
-      - name: Build peony
-        run: go build -trimpath -o /tmp/peony ./cmd/peony
-
-      - name: Smoke test CLI help
-        run: |
-          /tmp/peony version
-          /tmp/peony help tui
-          bash install.sh --help
+      - name: Validate Peony
+        uses: ./.github/actions/validate
